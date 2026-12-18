@@ -2,6 +2,7 @@
 #include "upe/lexical.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -37,7 +38,10 @@ public:
                              std::span<const CstEvent> events);
   static FlatGreenTree build_slice(const SourceSlice& slice,
                                    std::span<const LexicalElement> leaves,
-                                   std::span<const CstEvent> events);
+                                   std::span<const CstEvent> events,
+                                   const std::function<void()>& poll = {});
+  // Accounted per-entry payload for parser budgets, excluding allocator slack.
+  static std::size_t entry_payload_bytes(bool leaf) noexcept;
   std::string reconstruct() const;
   ByteOffset width() const noexcept;
   GreenMetrics metrics() const noexcept;

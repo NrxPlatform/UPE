@@ -57,10 +57,10 @@ FlatGreenTree CstEventBuilder::build(std::shared_ptr<const SourceSnapshot> sourc
   return build_slice(SourceSlice(source, {0, source->size()}), leaves);
 }
 FlatGreenTree CstEventBuilder::build_slice(const SourceSlice& slice,
-    std::span<const LexicalElement> leaves) const {
+    std::span<const LexicalElement> leaves, const std::function<void()>& poll) const {
   if (!complete() || !marks_.empty())
     throw std::logic_error("CST builder has incomplete tree or open checkpoints");
-  return FlatGreenTree::build_slice(slice, leaves, events_);
+  return FlatGreenTree::build_slice(slice, leaves, events_, poll);
 }
 
 RedNode::RedNode(std::shared_ptr<const FlatGreenTree> tree)

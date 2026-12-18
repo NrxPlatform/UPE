@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <utility>
 #include <atomic>
-#include <functional>
+#include <locale>
 #include <iomanip>
 #include <set>
 #include <sstream>
@@ -16,7 +16,7 @@ std::string hash_string(const std::string& input) {
   // Reproducible non-cryptographic content fingerprint; versioned by caller.
   std::uint64_t value = 14695981039346656037ULL;
   for (unsigned char c : input) { value ^= c; value *= 1099511628211ULL; }
-  std::ostringstream out; out << "fnv1a64-v1:" << std::hex << std::setw(16) << std::setfill('0') << value;
+  std::ostringstream out; out.imbue(std::locale::classic()); out.exceptions(std::ios::badbit | std::ios::failbit); out << "fnv1a64-v2:" << std::hex << std::setw(16) << std::setfill('0') << value;
   return out.str();
 }
 }
@@ -184,86 +184,164 @@ ValidationReport GrammarBuilder::validate() const {
     if ((expr.kind == ExpressionKind::ordered_choice || expr.kind == ExpressionKind::sequence) && expr.operands.empty()) error("GRAM-02", "empty sequence or choice");
     if (expr.kind == ExpressionKind::native_rule) for (const auto& n : natives_) if (n.id.value == expr.kind_id && !n.consumes_input_contract) error("GRAM-08", "native rule lacks source contract");
   }
-  // Opt-in rules must be transitively pure PEG graphs. Native bindings,
-  // recovery, and cuts are deliberately ineligible even behind references.
-  for (auto rule : memo_rules_) {
-    if (!definitions.contains(rule)) { error("GRAM-13","undefined memo rule"); continue; }
-    std::vector<ExprId> work{definitions.at(rule)};
-    std::unordered_set<std::uint32_t> seen;
-    bool safe = true;
-    while (!work.empty()) {
-      const auto id = work.back().value; work.pop_back();
-      if (!seen.insert(id).second) continue;
-      if (id >= expressions_.size()) { safe = false; break; }
-      const auto& e = expressions_[id];
-      if (e.kind == ExpressionKind::native_rule || e.kind == ExpressionKind::cut ||
-          e.kind == ExpressionKind::recovery) { safe = false; break; }
-      if (e.kind == ExpressionKind::reference) {
-        if (!definitions.contains(e.reference.id.value)) { safe = false; break; }
-        work.push_back(definitions.at(e.reference.id.value));
+  // Reverse all expression dependencies once. Both memo eligibility and
+  // nullable propagation use worklists instead of repeated graph traversals.
+  const auto count = expressions_.size();
+  using Index = std::uint32_t;
+  std::vector<bool> unsafe(count);
+  {
+    std::vector<std::vector<Index>> parents(count);
+    std::vector<Index> work;
+    for (std::size_t i=0;i<count;++i) {
+      const auto id=static_cast<Index>(i);
+      const auto& e=expressions_[i];
+      bool blocked=e.kind==ExpressionKind::native_rule || e.kind==ExpressionKind::cut ||
+                   e.kind==ExpressionKind::recovery;
+      for (auto child:e.operands) {
+        if (child.value<count) parents[child.value].push_back(id);
+        else blocked=true;
       }
-      work.insert(work.end(),e.operands.begin(),e.operands.end());
+      if (e.kind==ExpressionKind::reference) {
+        const auto it=definitions.find(e.reference.id.value);
+        if (it!=definitions.end() && it->second.value<count) parents[it->second.value].push_back(id);
+        else blocked=true;
+      }
+      if (blocked) { unsafe[i]=true; work.push_back(id); }
     }
-    if (!safe) error("GRAM-13","memoization rule reaches cut, recovery, native or unresolved graph: "+std::to_string(rule));
+    while (!work.empty()) {
+      const auto id=work.back(); work.pop_back();
+      for (auto parent:parents[id]) if (!unsafe[parent]) {
+        unsafe[parent]=true; work.push_back(parent);
+      }
+    }
   }
-  // Conservative least-fixed-point nullability. Unknown native hooks treated nullable when declared so.
-  std::vector<bool> nullable(expressions_.size(), false);
-  auto may_empty = [&](const Expression& e) {
-    const auto child = [&](std::size_t i) { return i < e.operands.size() && e.operands[i].value < nullable.size() && nullable[e.operands[i].value]; };
-    switch (e.kind) {
-      case ExpressionKind::eof: case ExpressionKind::cut: case ExpressionKind::optional: case ExpressionKind::repeat:
-      case ExpressionKind::and_predicate: case ExpressionKind::not_predicate: return true;
-      case ExpressionKind::sequence: return std::all_of(e.operands.begin(), e.operands.end(), [&](ExprId id) { return id.value < nullable.size() && nullable[id.value]; });
-      case ExpressionKind::ordered_choice: return std::any_of(e.operands.begin(), e.operands.end(), [&](ExprId id) { return id.value < nullable.size() && nullable[id.value]; });
-      case ExpressionKind::node: case ExpressionKind::one_or_more: return child(0);
-      case ExpressionKind::bounded_repeat: return e.min_occurs == 0 || child(0);
-      case ExpressionKind::recovery: return e.recovery.missing_kind != 0 || child(0);
-      case ExpressionKind::reference: { const auto it = definitions.find(e.reference.id.value); return it != definitions.end() && it->second.value < nullable.size() && nullable[it->second.value]; }
-      case ExpressionKind::native_rule: { const auto it = std::find_if(natives_.begin(), natives_.end(), [&](const auto& n) { return n.id.value == e.kind_id; }); return it != natives_.end() && it->may_match_empty; }
-      default: return false;
+  for (auto rule:memo_rules_) {
+    const auto it=definitions.find(rule);
+    if (it==definitions.end() || it->second.value>=count || unsafe[it->second.value])
+      error("GRAM-13","memoization rule reaches cut, recovery, native or unresolved graph: "+std::to_string(rule));
+  }
+
+  // Least fixed point: each nullable expression is discovered once. For a
+  // sequence, all operands must become nullable; a choice needs only one.
+  // Dependency occurrences (including duplicates) are counted individually.
+  std::vector<bool> nullable(count);
+  {
+    std::vector<std::vector<Index>> parents(count);
+    std::vector<std::size_t> needs(count,1);
+    std::vector<Index> work;
+    auto mark=[&](Index id) {
+      if (!nullable[id]) { nullable[id]=true; work.push_back(id); }
+    };
+    for (std::size_t i=0;i<count;++i) {
+      const auto id=static_cast<Index>(i);
+      const auto& e=expressions_[i];
+      auto depend=[&](ExprId child) {
+        if (child.value<count) parents[child.value].push_back(id);
+      };
+      switch (e.kind) {
+        case ExpressionKind::eof: case ExpressionKind::cut: case ExpressionKind::optional:
+        case ExpressionKind::repeat: case ExpressionKind::and_predicate:
+        case ExpressionKind::not_predicate: mark(id); break;
+        case ExpressionKind::sequence:
+          needs[i]=e.operands.size();
+          if (!needs[i]) mark(id);
+          for (auto child:e.operands) depend(child);
+          break;
+        case ExpressionKind::ordered_choice:
+          for (auto child:e.operands) depend(child);
+          break;
+        case ExpressionKind::bounded_repeat:
+          if (!e.min_occurs) { mark(id); break; }
+          if (!e.operands.empty()) depend(e.operands.front());
+          break;
+        case ExpressionKind::recovery:
+          if (e.recovery.missing_kind) { mark(id); break; }
+          if (!e.operands.empty()) depend(e.operands.front());
+          break;
+        case ExpressionKind::node: case ExpressionKind::one_or_more:
+          if (!e.operands.empty()) depend(e.operands.front());
+          break;
+        case ExpressionKind::reference: {
+          const auto it=definitions.find(e.reference.id.value);
+          if (it!=definitions.end()) depend(it->second);
+          break;
+        }
+        case ExpressionKind::native_rule: {
+          const auto it=std::find_if(natives_.begin(),natives_.end(),[&](const auto& n){return n.id.value==e.kind_id;});
+          if (it!=natives_.end() && it->may_match_empty) mark(id);
+          break;
+        }
+        default: break;
+      }
     }
-  };
-  for (std::size_t pass = 0; pass <= expressions_.size(); ++pass) {
-    bool changed = false;
-    for (std::size_t i = 0; i < expressions_.size(); ++i) if (!nullable[i] && may_empty(expressions_[i])) { nullable[i] = true; changed = true; }
-    if (!changed) break;
+    while (!work.empty()) {
+      const auto id=work.back(); work.pop_back();
+      for (auto parent:parents[id]) if (!nullable[parent] && --needs[parent]==0) mark(parent);
+    }
   }
   for (const auto& expr : expressions_) if ((expr.kind == ExpressionKind::repeat || expr.kind == ExpressionKind::one_or_more) && !expr.operands.empty() && expr.operands.front().value < nullable.size() && nullable[expr.operands.front().value]) error("GRAM-05", "nullable repeated operand");
-  // First-call graph detects recursion through nullable prefixes and predicates.
-  std::unordered_map<std::uint32_t, std::set<std::uint32_t>> edges;
-  std::function<void(ExprId, std::set<std::uint32_t>&, std::set<std::uint32_t>&)> first;
-  first = [&](ExprId id, std::set<std::uint32_t>& targets, std::set<std::uint32_t>& visited) {
-    if (id.value >= expressions_.size() || !visited.insert(id.value).second) return;
-    const auto& e = expressions_[id.value];
-    if (e.kind == ExpressionKind::reference) { targets.insert(e.reference.id.value); return; }
-    if (e.kind == ExpressionKind::bounded_repeat && e.max_occurs == 0) return;
-    if (e.kind == ExpressionKind::sequence) {
-      for (const auto child : e.operands) { first(child, targets, visited); if (child.value >= nullable.size() || !nullable[child.value]) break; }
-    } else for (const auto child : e.operands) first(child, targets, visited);
-  };
-  for (const auto& rule : rules_) if (rule.defined) { std::set<std::uint32_t> visited; first(rule.definition, edges[rule.id.value], visited); }
-  std::unordered_map<std::uint32_t, int> state;
-  std::function<void(std::uint32_t)> dfs = [&](std::uint32_t id) {
-    state[id] = 1;
-    for (auto to : edges[id]) if (definitions.contains(to)) {
-      if (state[to] == 1) error("GRAM-04", "left recursion detected at rule " + std::to_string(to));
-      else if (state[to] == 0) dfs(to);
+
+  // First-call expression graph, including reference edges to definitions.
+  // Non-reference construction edges are acyclic. A cycle through a reference
+  // is a first-call recursion cycle; peel the directed graph iteratively.
+  {
+    std::vector<std::vector<Index>> edges(count);
+    std::vector<std::size_t> indegree(count);
+    for (std::size_t i=0;i<count;++i) {
+      const auto& e=expressions_[i];
+      auto add=[&](ExprId child) {
+        if (child.value<count) {
+          edges[i].push_back(child.value);
+          ++indegree[child.value];
+        }
+      };
+      if (e.kind==ExpressionKind::reference) {
+        const auto it=definitions.find(e.reference.id.value);
+        if (it!=definitions.end()) add(it->second);
+      } else if (e.kind!=ExpressionKind::bounded_repeat || e.max_occurs!=0) {
+        for (auto child:e.operands) {
+          add(child);
+          if (e.kind==ExpressionKind::sequence &&
+              (child.value>=count || !nullable[child.value])) break;
+        }
+      }
     }
-    state[id] = 2;
-  };
-  for (const auto& rule : rules_) if (!state[rule.id.value]) dfs(rule.id.value);
-  // Cut scope is lexical in the expression graph; references are validated separately at runtime.
-  std::function<void(ExprId, bool, std::set<std::uint64_t>&)> cuts;
-  cuts = [&](ExprId id, bool in_choice, std::set<std::uint64_t>& visited) {
-    if (id.value >= expressions_.size()) return;
-    const auto key = (static_cast<std::uint64_t>(id.value) << 1) | static_cast<unsigned>(in_choice);
-    if (!visited.insert(key).second) return;
-    const auto& e = expressions_[id.value];
-    if (e.kind == ExpressionKind::cut && !in_choice) error("GRAM-06", "cut without choice scope");
-    for (auto child : e.operands) cuts(child, in_choice || e.kind == ExpressionKind::ordered_choice, visited);
-    if (e.kind == ExpressionKind::reference) { const auto it = definitions.find(e.reference.id.value); if (it != definitions.end()) cuts(it->second, in_choice, visited); }
-  };
-  for (const auto& entry : entrypoints_) { const auto it = definitions.find(entry.second.value); if (it != definitions.end()) { std::set<std::uint64_t> visited; cuts(it->second, false, visited); } }
+    std::vector<Index> work;
+    for (std::size_t i=0;i<count;++i) if (!indegree[i]) work.push_back(static_cast<Index>(i));
+    std::size_t visited=0;
+    while (!work.empty()) {
+      const auto id=work.back(); work.pop_back(); ++visited;
+      for (auto child:edges[id]) if (--indegree[child]==0) work.push_back(child);
+    }
+    if (visited!=count) error("GRAM-04","left recursion detected in first-call graph");
+  }
+  // Cut scope has two possible states per expression. Shared visited state
+  // across entrypoints is safe because the state fully determines validation.
+  {
+    std::vector<unsigned char> seen(count);
+    std::vector<std::pair<ExprId,bool>> work;
+    auto visit=[&](ExprId id,bool in_choice) {
+      if (id.value>=count) return;
+      const auto bit=static_cast<unsigned char>(in_choice ? 2 : 1);
+      if (!(seen[id.value]&bit)) {
+        seen[id.value]|=bit; work.emplace_back(id,in_choice);
+      }
+    };
+    for (const auto& entry:entrypoints_) {
+      const auto it=definitions.find(entry.second.value);
+      if (it!=definitions.end()) visit(it->second,false);
+    }
+    while (!work.empty()) {
+      const auto [id,in_choice]=work.back(); work.pop_back();
+      const auto& e=expressions_[id.value];
+      if (e.kind==ExpressionKind::cut && !in_choice) error("GRAM-06","cut without choice scope");
+      for (auto child:e.operands) visit(child,in_choice || e.kind==ExpressionKind::ordered_choice);
+      if (e.kind==ExpressionKind::reference) {
+        const auto it=definitions.find(e.reference.id.value);
+        if (it!=definitions.end()) visit(it->second,in_choice);
+      }
+    }
+  }
   // Reachability includes calls after consuming prefixes, unlike left recursion.
   std::set<std::uint32_t> reached;
   std::vector<bool> seen(expressions_.size());
@@ -294,13 +372,21 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
   frozen->entrypoints_ = entrypoints_; frozen->native_rules_ = natives_; frozen->memo_rules_ = memo_rules_;
   for (const auto& rule : rules_) frozen->rule_definitions_.emplace(rule.id.value, rule.definition);
   std::ostringstream signature;
-  signature << language_.language << '\0' << language_.version << '\0' << language_.profile << '\0' << language_.revision << '\0';
+  signature.imbue(std::locale::classic());
+  signature.exceptions(std::ios::badbit | std::ios::failbit);
+  auto field = [&](const std::string& value) { signature << value.size() << ':' << value; };
+  field(language_.language); field(language_.version); field(language_.profile); field(language_.revision);
   if (tokens_.language) signature << "T" << tokens_.language << ':' << tokens_.revision << ';';
-  for (const auto& r : rules_) signature << "R" << r.id.value << ':' << r.name << ':' << r.definition.value << ';';
-  for (const auto& n : natives_) signature << "H" << n.id.value << ':' << n.stable_name << ':' << n.may_match_empty << ':' << n.consumes_input_contract
+  for (const auto& r : rules_) {
+    signature << "R" << r.id.value << ':'; field(r.name); signature << ':' << r.definition.value << ';';
+  }
+  for (const auto& n : natives_) {
+    signature << "H" << n.id.value << ':'; field(n.stable_name);
+    signature << ':' << n.may_match_empty << ':' << n.consumes_input_contract
     << ':' << static_cast<int>(n.side_effects) << ':' << static_cast<int>(n.context)
     << ':' << n.cancellation_safe << ':' << n.supports_rollback << ':'
     << n.memoizable << ':' << n.declared_lookahead_bytes << ';';
+  }
   // Code addresses/lifetime handles are never fingerprinted. A changed hook
   // implementation requires a new pinned frontend/grammar revision.
   for (const auto& n : natives_) if (n.callback || n.input_mode != parse::NativeInputMode::any)
@@ -321,7 +407,9 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
   }
   std::vector<std::pair<std::string, RuleId>> sorted(entrypoints_.begin(), entrypoints_.end());
   std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-  for (const auto& entry : sorted) signature << "P" << entry.first << ':' << entry.second.value << ';';
+  for (const auto& entry : sorted) {
+    signature << "P"; field(entry.first); signature << ':' << entry.second.value << ';';
+  }
   frozen->fingerprint_ = hash_string(signature.str());
   return frozen;
 }

@@ -57,15 +57,20 @@ int main(int argc, char** argv) {
   try {
     std::ifstream in(argv[2],std::ios::binary);
     if (!in) throw std::runtime_error("cannot open input");
+    ParseOptions options{key,"main",100,{},argc != 4};
     std::string bytes;
     char buffer[4096];
     while (in) {
       in.read(buffer,sizeof buffer);
-      bytes.append(buffer,static_cast<std::size_t>(in.gcount()));
+      const auto count=static_cast<std::size_t>(in.gcount());
+      if (count > options.limits.max_input_bytes-bytes.size()) {
+        std::cerr << "limit_exceeded: input byte limit\n";
+        return 2;
+      }
+      bytes.append(buffer,count);
     }
     if (in.bad() || !in.eof()) throw std::runtime_error("input read failure");
     auto source = SourceSnapshot::create(std::move(bytes),argv[2]);
-    ParseOptions options{key,"main",100,{},argc != 4};
     auto result = parse_full(SourceSlice(source,{0,source->size()}),demo_grammar(),Scannerless{1},options);
     std::cerr << status_name(result.outcome.status) << '\n';
     for (const auto& d : result.diagnostics)
@@ -82,7 +87,9 @@ int main(int argc, char** argv) {
       }
       if (!std::cout) throw std::runtime_error("output failure");
     } else if (result.outcome.failure)
-      std::cerr << result.outcome.failure->offset << ": " << result.outcome.failure->message << '\n';
+      std::cerr << result.outcome.failure->offset << ": "
+                << (result.outcome.failure->reason==FailureReason::allocation_failure ?
+                    "allocation or container capacity failure" : result.outcome.failure->message.c_str()) << '\n';
     if (result.outcome.status == Status::success) return 0;
     if (result.outcome.status == Status::recovered || result.outcome.status == Status::no_match ||
         result.outcome.status == Status::committed_failure) return 1;

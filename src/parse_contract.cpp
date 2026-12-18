@@ -11,7 +11,11 @@ Outcome make_outcome(Status status, std::uint64_t cursor, bool complete, std::op
     throw std::invalid_argument("successful result must be complete");
   if (status != Status::success && status != Status::recovered && complete)
     throw std::invalid_argument("unsuccessful result cannot be complete");
-  if (status == Status::limit_exceeded && (!failure || (failure->reason != FailureReason::budget_steps && failure->reason != FailureReason::budget_events && failure->reason != FailureReason::budget_diagnostics && failure->reason != FailureReason::budget_depth && failure->reason != FailureReason::budget_recovery)))
+  if (status == Status::limit_exceeded && (!failure || (failure->reason != FailureReason::budget_steps && failure->reason != FailureReason::budget_events && failure->reason != FailureReason::budget_diagnostics && failure->reason != FailureReason::budget_depth && failure->reason != FailureReason::budget_recovery &&
+      failure->reason != FailureReason::budget_input && failure->reason != FailureReason::budget_nodes &&
+      failure->reason != FailureReason::budget_context && failure->reason != FailureReason::budget_checkpoints &&
+      failure->reason != FailureReason::budget_failure_bytes && failure->reason != FailureReason::budget_time &&
+      failure->reason != FailureReason::allocation_failure && failure->reason != FailureReason::budget_tree_bytes)))
     throw std::invalid_argument("resource-limit result needs a budget failure");
   if (status == Status::cancelled && (!failure || failure->reason != FailureReason::cancelled))
     throw std::invalid_argument("cancelled result requires cancellation metadata");
@@ -24,18 +28,40 @@ Outcome make_outcome(Status status, std::uint64_t cursor, bool complete, std::op
 }
 namespace {
 std::atomic<std::uint64_t> next_session{1};
-bool charge(std::uint64_t& counter, std::uint64_t limit) { if (counter >= limit) return false; ++counter; return true; }
+bool fits(std::uint64_t counter, std::uint64_t limit, std::uint64_t amount) {
+  return counter <= limit && amount <= limit-counter;
 }
+bool charge(std::uint64_t& counter, std::uint64_t limit, std::uint64_t amount = 1) {
+  if (!fits(counter,limit,amount)) return false;
+  counter += amount;
+  return true;
+}
+}
+bool BudgetState::charge_node() { return charge(nodes, limits.max_nodes); }
+bool BudgetState::charge_tree(std::uint64_t bytes) { return charge(tree_bytes,limits.max_tree_bytes,bytes); }
+bool BudgetState::charge_checkpoint(std::uint64_t bytes) {
+  if (checkpoint_count==std::numeric_limits<std::uint64_t>::max() ||
+      !charge(checkpoint_bytes,limits.max_checkpoint_bytes,bytes)) return false;
+  ++checkpoint_count;
+  return true;
+}
+bool BudgetState::charge_failure(std::uint64_t bytes) { return charge(failure_bytes, limits.max_failure_bytes,bytes); }
 bool BudgetState::charge_step() { return charge(steps, limits.max_steps); }
 bool BudgetState::charge_event() { return charge(events, limits.max_events); }
 bool BudgetState::charge_diagnostic() { return charge(diagnostics, limits.max_diagnostics); }
 bool BudgetState::charge_recovery() { return charge(recovery_actions, limits.max_recovery_actions); }
 bool BudgetState::charge_insertion() { return charge(insertions, limits.max_insertions); }
-bool BudgetState::replay(std::uint64_t work, std::uint64_t emitted, std::uint64_t extra_depth) {
-  if (steps > limits.max_steps || events > limits.max_events || depth > limits.max_depth ||
-      work > limits.max_steps-steps || emitted > limits.max_events-events ||
-      extra_depth > limits.max_depth-depth) return false;
-  steps += work; events += emitted;
+bool BudgetState::replay(std::uint64_t work, std::uint64_t emitted, std::uint64_t extra_depth,
+                         std::uint64_t constructed, std::uint64_t checkpoints, std::uint64_t failures,
+                         std::uint64_t count, std::uint64_t tree) {
+  if (!fits(steps,limits.max_steps,work) || !fits(events,limits.max_events,emitted) ||
+      !fits(depth,limits.max_depth,extra_depth) || !fits(nodes,limits.max_nodes,constructed) ||
+      !fits(checkpoint_bytes,limits.max_checkpoint_bytes,checkpoints) ||
+      !fits(failure_bytes,limits.max_failure_bytes,failures) ||
+      !fits(checkpoint_count,std::numeric_limits<std::uint64_t>::max(),count) ||
+      !fits(tree_bytes,limits.max_tree_bytes,tree)) return false;
+  steps += work; events += emitted; nodes += constructed;
+  checkpoint_bytes += checkpoints; failure_bytes += failures; checkpoint_count += count; tree_bytes += tree;
   peak_depth = std::max(peak_depth,depth+extra_depth);
   return true;
 }
@@ -78,12 +104,16 @@ void SessionContracts::set_lexer_state(LexerState state) {
   // may independently look ahead; only the offset is constrained here.
   lexer_ = std::move(state);
 }
-void SessionContracts::record_failure(std::size_t offset, std::string expected) {
+void SessionContracts::record_failure(std::size_t offset, std::string expected,
+                                      const std::function<void()>& poll) {
   if (expected.empty()) throw std::invalid_argument("expected token description cannot be empty");
   if (!farthest_ || offset > farthest_->byte_offset)
     farthest_ = FailureCandidate{offset, {std::move(expected)}};
   else if (offset == farthest_->byte_offset &&
-           std::find(farthest_->expected.begin(), farthest_->expected.end(), expected) == farthest_->expected.end())
+           std::none_of(farthest_->expected.begin(), farthest_->expected.end(), [&](const std::string& item) {
+             if (poll) poll();
+             return item==expected;
+           }))
     farthest_->expected.push_back(std::move(expected));
 }
 void SessionContracts::commit_failure(upe::Diagnostic diagnostic) {

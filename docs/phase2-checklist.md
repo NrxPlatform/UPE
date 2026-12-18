@@ -45,8 +45,20 @@ The five implementation stages each ship as a single overlay. S2.6 collects fina
 - [x] Execute a bounded per-session success/failure cache, rebase live event fragments, restore expectation/causal failure behavior, charge equivalent logical work/events/peak depth and fall back when budget or capacity prevent replay.
 - [x] Verify actual hits, nested/recursive capture, scannerless/eager trivia, predicates, committed failure/recovery, capacity and budget equivalence; exhaust short-input memo-on/off pairs.
 - [x] Local GCC Debug aggregate and independent focused tests completed. Per maintainer request, other build variants are not run in assistant environment.
-- [ ] Maintainer verify merged revision with Debug, Release, ASan+UBSan including supported leak check, Clang and exact SHA/CI. Full acceptance remains S2.6.
+- [x] Maintainer reported 57/57 passing and authorized S2.5. Configuration, exact revision and CI were not supplied.
+- [ ] Maintainer complete remaining variant/leak/CI evidence on exact merged revision; final acceptance remains S2.6.
 
-## Remaining stages
-- [ ] S2.5 — remaining resource limits, grammar-validation depth, allocation and overflow hardening, concurrency, determinism, properties, fuzz campaigns, core benchmark harness and sanitizer evidence. CORE-12–16.
+## S2.5 — resource limits, concurrency and hardening
+
+- [x] Add source-slice, cumulative node/tree/checkpoint/failure-payload, context-entry and cooperative elapsed-time budgets; preserve monotonic work, recovery and diagnostics.
+- [x] Extend memo replay to charge the new logical allowances, including rebase of checkpoint payload for outer choice depth; compare on/off success and limit outcomes.
+- [x] Contain C++ allocation/container-capacity failures, discard private aborted sessions rather than attempting allocation-dependent rollback, and poll flat-tree finalization.
+- [x] Use iterative validation graph worklists for deep grammars and canonical locale-independent versioned fingerprints.
+- [x] Exercise adversarial deep nesting, wide alternatives, long tokens, overflow-adjacent budgets, context exhaustion, timeout/cancellation and one-shot allocation faults.
+- [x] Execute parallel serial-equivalence checks with shared immutable source/grammar, independent sessions, native/contextual/eager inputs, memo, cancellation, and retained revision views.
+- [x] Add seeded fuzz/property harness and core benchmark; run Debug smoke and extended campaigns, preserve independent test targets and aggregate runner.
+- [x] Configure CI to require supported leak checking and fail on sanitizer errors; not executed in assistant environment.
+- [ ] Maintainer verify S2.5 Debug/Release/ASan+UBSan (including leak detection where supported)/Clang on exact merged revision; record raw logs, CI run, toolchain and fuzz/sanitizer evidence.
+
+## Remaining stage
 - [ ] S2.6 — review CORE-01–16, G1/G3, INCR-01–06 readiness, consumer evidence and limitations on the exact Git revision. Record CI run, reviewer and decision.

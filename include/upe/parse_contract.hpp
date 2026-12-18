@@ -2,6 +2,7 @@
 #include "upe/cst.hpp"
 #include "upe/diagnostics.hpp"
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <optional>
 #include <string>
@@ -9,7 +10,7 @@
 #include <utility>
 namespace upe::parse {
 enum class Status { success, recovered, no_match, committed_failure, limit_exceeded, cancelled, internal_error, unsupported_configuration };
-enum class FailureReason { none, unexpected_input, committed_choice, budget_steps, budget_events, budget_diagnostics, budget_depth, cancelled, unsupported_configuration, internal_error, budget_recovery };
+enum class FailureReason { none, unexpected_input, committed_choice, budget_steps, budget_events, budget_diagnostics, budget_depth, cancelled, unsupported_configuration, internal_error, budget_recovery, budget_input, budget_nodes, budget_context, budget_checkpoints, budget_failure_bytes, budget_time, allocation_failure, budget_tree_bytes };
 struct FailureDetail {
   FailureReason reason{FailureReason::none};
   std::size_t offset{};
@@ -36,17 +37,32 @@ struct FailureCandidate {
   std::size_t byte_offset{};
   std::vector<std::string> expected;
 };
-struct BudgetLimits { std::uint64_t max_steps{1'000'000}, max_events{1'000'000}, max_diagnostics{10'000}, max_depth{1'024}; std::uint64_t max_recovery_actions{10'000}, max_insertions{1'000}; };
+struct BudgetLimits {
+  std::uint64_t max_steps{1'000'000}, max_events{1'000'000}, max_diagnostics{10'000}, max_depth{1'024};
+  std::uint64_t max_recovery_actions{10'000}, max_insertions{1'000};
+  std::uint64_t max_input_bytes{64*1024*1024}, max_nodes{1'000'000};
+  std::uint64_t max_context_entries{4096}; // combined lexical stacks and native context
+  std::uint64_t max_checkpoint_bytes{512*1024*1024}; // cumulative logical checkpoint payload
+  std::uint64_t max_failure_bytes{8*1024*1024}; // cumulative candidate + diagnostic payload
+  std::uint64_t max_time_ms{}; // zero disables cooperative elapsed-time limit
+  std::uint64_t max_tree_bytes{256*1024*1024}; // cumulative accounted syntax/event payload
+};
 struct BudgetState {
   BudgetLimits limits;
   std::uint64_t steps{}, events{}, diagnostics{}, depth{}, peak_depth{}, recovery_actions{}, insertions{};
+  std::uint64_t nodes{}, checkpoint_bytes{}, failure_bytes{}, checkpoint_count{}, tree_bytes{};
+  bool charge_node();
+  bool charge_tree(std::uint64_t bytes);
+  bool charge_checkpoint(std::uint64_t bytes);
+  bool charge_failure(std::uint64_t bytes);
   bool charge_step();
   bool charge_event();
   bool charge_diagnostic();
   bool charge_recovery();
   bool charge_insertion();
   // Replay equivalent logical work atomically if all budgets permit it.
-  bool replay(std::uint64_t steps, std::uint64_t events, std::uint64_t extra_depth);
+  bool replay(std::uint64_t steps, std::uint64_t events, std::uint64_t extra_depth,
+              std::uint64_t nodes = 0, std::uint64_t checkpoints = 0, std::uint64_t failures = 0, std::uint64_t count = 0, std::uint64_t tree = 0);
   bool enter_rule();
   void exit_rule();
 };
@@ -70,8 +86,10 @@ public:
   void advance(std::size_t cursor);
   const LexerState& lexer_state() const noexcept { return lexer_; }
   void set_lexer_state(LexerState state);
+  void set_byte_offset(std::size_t offset) noexcept { lexer_.byte_offset = offset; }
   // Farthest speculative expectations survive rollback but are NOT diagnostics.
-  void record_failure(std::size_t byte_offset, std::string expected);
+  void record_failure(std::size_t byte_offset, std::string expected,
+                      const std::function<void()>& poll = {});
   const std::optional<FailureCandidate>& farthest_failure() const noexcept { return farthest_; }
   // Report a committed failure separately; this record survives speculative restore.
   void commit_failure(upe::Diagnostic diagnostic);
@@ -99,8 +117,14 @@ public:
   bool charge_event() { return budget_.charge_event(); }
   bool charge_recovery() { return budget_.charge_recovery(); }
   bool charge_insertion() { return budget_.charge_insertion(); }
-  bool replay(std::uint64_t steps, std::uint64_t events, std::uint64_t extra_depth) {
-    return budget_.replay(steps,events,extra_depth);
+  bool charge_node() { return budget_.charge_node(); }
+  bool charge_tree(std::uint64_t bytes) { return budget_.charge_tree(bytes); }
+  bool charge_checkpoint(std::uint64_t bytes) { return budget_.charge_checkpoint(bytes); }
+  bool charge_failure(std::uint64_t bytes) { return budget_.charge_failure(bytes); }
+  bool replay(std::uint64_t steps, std::uint64_t events, std::uint64_t extra_depth,
+              std::uint64_t nodes = 0, std::uint64_t checkpoints = 0, std::uint64_t failures = 0,
+              std::uint64_t count = 0, std::uint64_t tree = 0) {
+    return budget_.replay(steps,events,extra_depth,nodes,checkpoints,failures,count,tree);
   }
   bool enter_rule();
   void exit_rule();

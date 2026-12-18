@@ -7,6 +7,8 @@
 #include <new>
 #include <map>
 #include <tuple>
+#include <chrono>
+#include <limits>
 
 namespace upe::parse {
 namespace {
@@ -39,7 +41,8 @@ class Interpreter {
     Match match{Match::no};
     ByteOffset end{};
     std::size_t cursor{};
-    std::uint64_t steps{}, events{}, extra_depth{};
+    std::uint64_t steps{}, events{}, extra_depth{}, nodes{}, checkpoints{}, failures{}, checkpoint_count{}, tree_bytes{};
+    std::size_t choice_depth{};
     std::vector<CstEvent> fragment; // leaf indices relative to this fragment
     std::vector<LexicalElement> leaves;
     std::optional<FailureCandidate> expectations;
@@ -49,7 +52,8 @@ class Interpreter {
   struct MemoCapture {
     MemoKey key;
     std::size_t event_start{};
-    std::uint64_t steps{}, events{}, depth{}, peak{}, failure_revision{};
+    std::uint64_t steps{}, events{}, depth{}, peak{}, failure_revision{}, nodes{}, checkpoints{}, failures{}, checkpoint_count{}, tree_bytes{};
+    std::size_t choice_depth{};
     std::optional<FailureCandidate> saved_expectations;
   };
   struct Frame {
@@ -79,6 +83,7 @@ class Interpreter {
   std::size_t probe_depth_{};
   bool recover_errors_{};
   std::stop_token cancellation_;
+  const std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
   MemoOptions memo_options_;
   MemoStats memo_stats_;
   std::map<MemoKey,MemoEntry> memo_;
@@ -86,7 +91,27 @@ class Interpreter {
   std::uint64_t failure_revision_{};
 
 
+  // Overflow-safe logical payload accounting. Check before making a copy.
+  static constexpr std::uint64_t choice_checkpoint_unit = sizeof(bool)+sizeof(std::pair<std::size_t,std::uint64_t>);
+  void checkpoint_charge() {
+    const auto& state = session_.lexer_state();
+    const auto& budget = session_.budget();
+    auto remaining = budget.limits.max_checkpoint_bytes-budget.checkpoint_bytes;
+    const auto available = remaining;
+    auto add = [&](std::uint64_t count, std::uint64_t unit) {
+      if (count > remaining/unit) limit(FailureReason::budget_checkpoints,"checkpoint payload limit");
+      remaining -= count*unit;
+    };
+    add(1,sizeof(Transaction));
+    add(state.modes.size(),sizeof(std::uint32_t));
+    add(state.indents.size(),sizeof(std::uint32_t));
+    // Conservative upper bound including a cut revision for each choice.
+    add(session_.choice_depth(),choice_checkpoint_unit);
+    if (!session_.charge_checkpoint(available-remaining)) invariant("checkpoint charge mismatch");
+  }
   Transaction checkpoint() {
+    poll();
+    checkpoint_charge();
     return {session_.checkpoint(), events_.checkpoint(), leaves_.size()};
   }
   void rollback(Transaction mark) {
@@ -99,9 +124,7 @@ class Interpreter {
 
   ByteOffset offset() const { return session_.lexer_state().byte_offset; }
   void position(ByteOffset at) {
-    auto state = session_.lexer_state();
-    state.byte_offset = static_cast<std::size_t>(at);
-    session_.set_lexer_state(std::move(state));
+    session_.set_byte_offset(static_cast<std::size_t>(at));
   }
   [[noreturn]] void unsupported(const char* message) const {
     throw Stop{Status::unsupported_configuration, FailureReason::unsupported_configuration,
@@ -116,14 +139,61 @@ class Interpreter {
   void poll() const {
     if (cancellation_.stop_requested())
       throw Stop{Status::cancelled,FailureReason::cancelled,offset(),"parse cancelled"};
+    const auto ms = session_.budget().limits.max_time_ms;
+    if (ms && static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-started_).count()) >= ms)
+      limit(FailureReason::budget_time,"parse time limit");
   }
   void step() {
     poll();
     if (!session_.step()) limit(FailureReason::budget_steps, "PEG work limit");
   }
-  void event() {
+  void event(bool node = false, bool leaf = false) {
     poll();
     if (!session_.charge_event()) limit(FailureReason::budget_events, "CST event limit");
+    if (node && (session_.budget().nodes >= std::numeric_limits<std::uint32_t>::max() ||
+                 !session_.charge_node())) limit(FailureReason::budget_nodes,"CST node limit");
+    const auto bytes=sizeof(CstEvent)+(node ? FlatGreenTree::entry_payload_bytes(leaf) : 0);
+    if (!session_.charge_tree(bytes)) limit(FailureReason::budget_tree_bytes,"CST payload limit");
+  }
+  void check_context(std::size_t modes, std::size_t indents, std::size_t extra = 0) const {
+    auto remaining = session_.budget().limits.max_context_entries;
+    for (auto count : {modes,indents,session_.context().size(),extra}) {
+      if (count > remaining) limit(FailureReason::budget_context,"context entry limit");
+      remaining -= count;
+    }
+  }
+  void check_context(const LexerState& state, std::size_t extra = 0) const {
+    check_context(state.modes.size(),state.indents.size(),extra);
+  }
+  template<class F> void charge_failure_payload(F&& calculate) {
+    const auto& budget = session_.budget();
+    auto remaining = budget.limits.max_failure_bytes-budget.failure_bytes;
+    const auto available = remaining;
+    auto add = [&](std::uint64_t count, std::uint64_t unit = 1) {
+      if (count > remaining/unit) limit(FailureReason::budget_failure_bytes,"failure payload limit");
+      remaining -= count*unit;
+    };
+    calculate(add);
+    if (!session_.charge_failure(available-remaining)) invariant("failure payload charge mismatch");
+  }
+  std::string failure_message(const FailureCandidate& failure,const char* prefix) {
+    const std::string_view start(prefix);
+    charge_failure_payload([&](auto add) {
+      // Account for diagnostic message plus optional recovery expectation list,
+      // including a separator allowance and string records.
+      add(1,sizeof(Diagnostic)); add(start.size());
+      for (const auto& expected : failure.expected) {
+        poll(); add(1,sizeof(std::string)+4); add(expected.size(),2);
+      }
+    });
+    std::string message(start);
+    for (std::size_t i=0;i<failure.expected.size();++i) {
+      poll();
+      if (i) message += " or ";
+      message += failure.expected[i];
+    }
+    return message;
   }
   ExprId definition(grammar::RuleId rule) const {
     return graph_.rule_definitions().at(rule.value);
@@ -159,6 +229,7 @@ class Interpreter {
     }
     if (const auto* lexer = std::get_if<ContextualInput>(&input_)) {
       if (!lexer->next) unsupported("missing contextual lexer");
+      check_context(lexer->initial_modes.size(),lexer->initial_indents.size());
       session_.set_lexer_state({static_cast<std::size_t>(offset()),
                                lexer->initial_modes, lexer->initial_indents});
       return;
@@ -212,7 +283,7 @@ class Interpreter {
         case Kind::sequence: case Kind::ordered_choice: case Kind::node: case Kind::eof:
         case Kind::optional: case Kind::repeat: case Kind::one_or_more: case Kind::bounded_repeat:
         case Kind::and_predicate: case Kind::not_predicate: case Kind::cut: break;
-        default: unsupported("operator unavailable in S2.4");
+        default: unsupported("operator unavailable in owned PEG runtime");
       }
       for (auto id : e.operands) visit(id);
     }
@@ -220,7 +291,7 @@ class Interpreter {
   }
 
   void append(const LexicalElement& leaf) {
-    event();
+    event(true,true);
     events_.leaf(leaves_.size());
     leaves_.push_back(leaf);
     position(leaf.range().end);
@@ -230,6 +301,7 @@ class Interpreter {
   std::optional<LexedToken> peek() {
     if (offset() == source_.range().end) return std::nullopt;
     if (const auto* eager = std::get_if<TokenInput>(&input_)) {
+      if (session_.cursor() >= eager->elements.size()) invariant("eager token cursor out of range");
       const auto& leaf = eager->elements[session_.cursor()];
       auto state = session_.lexer_state();
       state.byte_offset = static_cast<std::size_t>(leaf.range().end);
@@ -242,6 +314,7 @@ class Interpreter {
       if (!physical_element(lexed.element, offset()) ||
           lexed.next_state.byte_offset != lexed.element.range().end)
         invariant("contextual lexer violated physical token contract");
+      check_context(lexed.next_state);
       return lexed;
     }
     return std::nullopt;
@@ -263,11 +336,16 @@ class Interpreter {
   void set_last_failure(std::optional<FailureCandidate> failure) {
     last_failure_ = std::move(failure);
     failure_cut_depth_.reset();
+    if (failure_revision_ == std::numeric_limits<std::uint64_t>::max())
+      limit(FailureReason::budget_steps,"failure revision exhausted");
     ++failure_revision_;
   }
   bool miss(std::string expected) {
+    charge_failure_payload([&](auto add) {
+      add(2,sizeof(FailureCandidate)+sizeof(std::string)); add(expected.size(),2);
+    });
     set_last_failure(FailureCandidate{static_cast<std::size_t>(offset()), {expected}});
-    session_.record_failure(offset(), std::move(expected));
+    session_.record_failure(offset(), std::move(expected),[this] { poll(); });
     return false;
   }
   bool eof() {
@@ -355,7 +433,10 @@ class Interpreter {
         require_context(true,true);
         auto state=parser_.session_.lexer_state();
         auto& stack=mode_stack ? state.modes : state.indents;
-        if (value) stack.push_back(*value);
+        if (value) {
+          parser_.check_context(state,1);
+          stack.push_back(*value);
+        }
         else {
           if (stack.empty()) parser_.invariant("native lexical stack underflow");
           stack.pop_back();
@@ -425,7 +506,7 @@ class Interpreter {
     void start_node(std::uint32_t kind) override {
       guarded([&] {
         if (!kind) parser_.invariant("zero native syntax kind");
-        parser_.event(); parser_.events_.start(kind); ++open_nodes_;
+        parser_.event(true); parser_.events_.start(kind); ++open_nodes_;
       });
     }
     void finish_node() override {
@@ -443,7 +524,11 @@ class Interpreter {
       });
     }
     void push_context(std::uint64_t value) override {
-      guarded([&] { require_context(true); parser_.session_.push_context(value); });
+      guarded([&] {
+        require_context(true);
+        parser_.check_context(parser_.session_.lexer_state(),1);
+        parser_.session_.push_context(value);
+      });
     }
     std::optional<std::uint32_t> mode() override { return top(true); }
     std::optional<std::uint32_t> indent() override { return top(false); }
@@ -494,7 +579,7 @@ class Interpreter {
     std::uint64_t skipped_tokens = 0;
     bool opened = false;
     auto open = [&] {
-      if (!opened) { event(); events_.start_error(profile.error_node_kind); opened = true; }
+      if (!opened) { event(true); events_.start_error(profile.error_node_kind); opened = true; }
     };
     const bool bytes = profile.mode == grammar::RecoveryMode::bytes;
     while (offset() != source_.range().end) {
@@ -546,9 +631,7 @@ class Interpreter {
     event(); events_.finish();
     if (session_.budget().diagnostics >= session_.budget().limits.max_diagnostics)
       limit(FailureReason::budget_diagnostics, "diagnostic limit during recovery");
-    std::string message = committed ? "recovered committed failure: expected " : "recovered: expected ";
-    message += failure.expected.front();
-    for (std::size_t i=1; i<failure.expected.size(); ++i) message += " or " + failure.expected[i];
+    auto message = failure_message(failure,committed ? "recovered committed failure: expected " : "recovered: expected ");
     DiagnosticBag checked;
     checked.add({"PEG-003", Severity::error, {source_.snapshot(), {begin,end}}, message, {},
                  RecoveryInfo{failure.byte_offset, {begin,end}, profile.missing_kind,
@@ -560,8 +643,10 @@ class Interpreter {
   }
 
   void merge_expectations(std::optional<FailureCandidate> local) {
-    if (local) for (auto& expected : local->expected)
-      session_.record_failure(local->byte_offset, std::move(expected));
+    if (local) for (auto& expected : local->expected) {
+      poll();
+      session_.record_failure(local->byte_offset, std::move(expected),[this] { poll(); });
+    }
   }
 
   void note_depth(std::uint64_t depth) {
@@ -602,6 +687,25 @@ class Interpreter {
     merge_expectations(entry.expectations);
     if (entry.changed_failure) set_last_failure(entry.last_failure);
   }
+  // A pure rule may be reused under a different number of outer choices.
+  // Each captured checkpoint copied those outer choices; rebase its logical
+  // resource charge just as replay rebases its leaf indices.
+  std::optional<std::uint64_t> rebased_checkpoints(const MemoEntry& entry) const {
+    const auto current=session_.choice_depth();
+    const auto old=entry.choice_depth;
+    const auto delta=current>=old ? current-old : old-current;
+    constexpr auto max=std::numeric_limits<std::uint64_t>::max();
+    if (delta>max/choice_checkpoint_unit) return {};
+    const auto per=delta*choice_checkpoint_unit;
+    if (per && entry.checkpoint_count>max/per) return {};
+    const auto change=per*entry.checkpoint_count;
+    if (current>=old) {
+      if (change>max-entry.checkpoints) return {};
+      return entry.checkpoints+change;
+    }
+    if (change>entry.checkpoints) return {};
+    return entry.checkpoints-change;
+  }
   std::optional<Match> begin_memo(Frame& frame, grammar::RuleId rule) {
     if (!memo_options_.enabled || !graph_.memoization_eligible(rule)) return {};
     if (!memo_context_safe()) { ++memo_stats_.context_bypasses; return {}; }
@@ -612,7 +716,10 @@ class Interpreter {
       const auto& entry=found->second;
       // With insufficient headroom execute the original path, so the exact
       // resource failure offset/counters are not manufactured by a cache hit.
-      if (!session_.replay(entry.steps,entry.events,entry.extra_depth)) {
+      const auto checkpoints=rebased_checkpoints(entry);
+      if (!checkpoints ||
+          !session_.replay(entry.steps,entry.events,entry.extra_depth,
+                           entry.nodes,*checkpoints,entry.failures,entry.checkpoint_count,entry.tree_bytes)) {
         ++memo_stats_.budget_bypasses;
         return {};
       }
@@ -627,7 +734,9 @@ class Interpreter {
     }
     const auto& budget=session_.budget();
     frame.memo=MemoCapture{key,events_.events().size(),budget.steps,budget.events,
-                           budget.depth,budget.depth,failure_revision_,session_.take_expectations()};
+                           budget.depth,budget.depth,failure_revision_,budget.nodes,
+                           budget.checkpoint_bytes,budget.failure_bytes,budget.checkpoint_count,budget.tree_bytes,session_.choice_depth(),
+                           session_.take_expectations()};
     capturing_.push_back(frames_.size()-1);
     return {};
   }
@@ -663,6 +772,12 @@ class Interpreter {
       entry.steps=session_.budget().steps-capture.steps;
       entry.events=session_.budget().events-capture.events;
       entry.extra_depth=capture.peak-capture.depth;
+      entry.nodes=session_.budget().nodes-capture.nodes;
+      entry.checkpoints=session_.budget().checkpoint_bytes-capture.checkpoints;
+      entry.failures=session_.budget().failure_bytes-capture.failures;
+      entry.checkpoint_count=session_.budget().checkpoint_count-capture.checkpoint_count;
+      entry.tree_bytes=session_.budget().tree_bytes-capture.tree_bytes;
+      entry.choice_depth=capture.choice_depth;
       entry.expectations=local; entry.changed_failure=changed;
       if (changed) entry.last_failure=last_failure_;
       entry.fragment.reserve(event_count);
@@ -730,6 +845,7 @@ class Interpreter {
     enter(root);
     Match match = Match::no;
     while (!frames_.empty()) {
+      poll();
       auto& frame = frames_.back();
       const auto& e = expression(frame.id);
       switch (e.kind) {
@@ -768,7 +884,7 @@ class Interpreter {
         case Kind::node:
           if (!frame.next) {
             ++frame.next;
-            event();
+            event(true);
             events_.start(e.kind_id);
             enter(e.operands.at(0));
             continue;
@@ -885,7 +1001,11 @@ class Interpreter {
 
 public:
   Interpreter(const SourceSlice& source, const FrozenGrammar& graph, Input input, const ParseOptions& options)
-      : source_(source), graph_(graph), input_(std::move(input)), session_(options.limits),
+      : source_(source), graph_(graph), input_(std::move(input)), session_([&] {
+        auto limits=options.limits;
+        limits.max_nodes=std::min<std::uint64_t>(limits.max_nodes,std::numeric_limits<std::uint32_t>::max());
+        return limits;
+      }()),
         recover_errors_(options.recover_errors), cancellation_(options.cancellation), memo_options_(options.memo) {
     position(source.range().begin);
   }
@@ -894,10 +1014,13 @@ public:
     std::optional<Transaction> document;
     try {
       poll();
+      if (source_.range().end-source_.range().begin > options.limits.max_input_bytes)
+        limit(FailureReason::budget_input,"input slice byte limit");
       const auto root = select(options);
       validate_input();
       document = checkpoint();
-      event();
+      if (!session_.charge_tree(sizeof(FlatGreenTree))) limit(FailureReason::budget_tree_bytes,"CST payload limit");
+      event(true);
       events_.start(options.root_kind);
       auto match = evaluate(root);
       if (match == Match::yes && !eof()) match = Match::no;
@@ -907,10 +1030,7 @@ public:
         auto failure = committed ? last_failure_ : session_.farthest_failure();
         if (!failure) invariant("missing terminal failure details");
         const auto at = failure->byte_offset;
-        std::string message = committed ? "committed choice: expected " : "expected ";
-        message += failure->expected.front();
-        for (std::size_t i = 1; i < failure->expected.size(); ++i)
-          message += " or " + failure->expected[i];
+        auto message = failure_message(*failure,committed ? "committed choice: expected " : "expected ");
         rollback(std::move(*document));
         document.reset();
         if (session_.budget().diagnostics >= options.limits.max_diagnostics)
@@ -919,44 +1039,53 @@ public:
         checked.add({committed ? "PEG-002" : "PEG-001", Severity::error,
                      {source_.snapshot(), {at, at}}, message, {}});
         session_.commit_failure(checked.entries().front());
-        result.diagnostics = session_.committed_diagnostics();
-        result.outcome = make_outcome(committed ? Status::committed_failure : Status::no_match,
+        auto diagnostics = session_.committed_diagnostics();
+        auto outcome = make_outcome(committed ? Status::committed_failure : Status::no_match,
             0, false, FailureDetail{committed ? FailureReason::committed_choice :
                                                FailureReason::unexpected_input, at, message});
+        poll();
+        result.diagnostics = std::move(diagnostics);
+        result.outcome = std::move(outcome);
       } else {
         event();
         events_.finish();
         commit(*document);
         document.reset();
-        auto tree = std::make_shared<const FlatGreenTree>(events_.build_slice(source_, leaves_));
+        auto tree = std::make_shared<const FlatGreenTree>(events_.build_slice(source_, leaves_, [this] { poll(); }));
         poll();
         auto diagnostics = session_.diagnostics();
         auto outcome = make_outcome(diagnostics.empty() ? Status::success : Status::recovered,
                                     session_.cursor(), true);
+        poll();
         result.tree = std::move(tree);
         result.diagnostics = std::move(diagnostics);
         result.consumed = source_.range();
         result.outcome = std::move(outcome);
       }
     } catch (const Stop& stop) {
-      while (!frames_.empty()) leave(false);
-      if (document) rollback(std::move(*document));
+      result.budget = session_.budget(); result.budget.depth = 0; result.memo = memo_stats_;
       result.outcome = make_outcome(stop.status, 0, false,
           FailureDetail{stop.reason, static_cast<std::size_t>(stop.at), stop.message});
+    } catch (const std::bad_alloc&) {
+      // No allocation-dependent rollback during fatal unwind. The entire
+      // private session is discarded; no partial output has been published.
+      result.outcome = make_outcome(Status::limit_exceeded, 0, false,
+          FailureDetail{FailureReason::allocation_failure, static_cast<std::size_t>(offset()), {}});
+    } catch (const std::length_error&) {
+      result.outcome = make_outcome(Status::limit_exceeded, 0, false,
+          FailureDetail{FailureReason::allocation_failure, static_cast<std::size_t>(offset()), {}});
     } catch (const std::exception& error) {
-      const auto at = offset();
-      while (!frames_.empty()) leave(false);
-      if (document) rollback(std::move(*document));
+      result.budget = session_.budget(); result.budget.depth = 0; result.memo = memo_stats_;
       result.outcome = make_outcome(Status::internal_error, 0, false,
-          FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(at), error.what()});
+          FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(offset()), error.what()});
     } catch (...) {
-      const auto at = offset();
-      while (!frames_.empty()) leave(false);
-      if (document) rollback(std::move(*document));
       result.outcome = make_outcome(Status::internal_error, 0, false,
-          FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(at), "nonstandard lexer/native exception"});
+          FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(offset()), "nonstandard lexer/native exception"});
     }
     result.budget = session_.budget();
+    // Fatal abort does not restore a potentially incomplete checkpoint.
+    // Private state is reclaimed by the Interpreter destructor.
+    result.budget.depth = 0;
     result.memo = memo_stats_;
   }
 
@@ -966,16 +1095,23 @@ public:
 ParseResult parse_full(SourceSlice source, std::shared_ptr<const FrozenGrammar> grammar,
                        Input input, const ParseOptions& options) {
   const auto start = source.range().begin;
-  ParseResult result{std::move(source), std::move(grammar), options.entrypoint, {},
+  ParseResult result{std::move(source), std::move(grammar), {}, {},
                      {start, start}, {}, {}, BudgetState{options.limits}};
-  if (!result.grammar) {
-    result.outcome = make_outcome(Status::unsupported_configuration, 0, false,
-        FailureDetail{FailureReason::unsupported_configuration, static_cast<std::size_t>(start),
-                      "missing grammar"});
-    return result;
-  }
   try {
+    result.entrypoint = options.entrypoint;
+    if (!result.grammar) {
+      result.outcome = make_outcome(Status::unsupported_configuration, 0, false,
+          FailureDetail{FailureReason::unsupported_configuration, static_cast<std::size_t>(start),
+                        "missing grammar"});
+      return result;
+    }
     Interpreter(result.input, *result.grammar, std::move(input), options).run(result, options);
+  } catch (const std::bad_alloc&) {
+    result.outcome = make_outcome(Status::limit_exceeded, 0, false,
+        FailureDetail{FailureReason::allocation_failure, static_cast<std::size_t>(start), {}});
+  } catch (const std::length_error&) {
+    result.outcome = make_outcome(Status::limit_exceeded, 0, false,
+        FailureDetail{FailureReason::allocation_failure, static_cast<std::size_t>(start), {}});
   } catch (const std::exception& error) {
     result.outcome = make_outcome(Status::internal_error, 0, false,
         FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(start), error.what()});

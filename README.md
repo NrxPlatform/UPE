@@ -2,7 +2,7 @@
 
 A native C++ project to build an independently implemented, multi-language syntax parsing engine. The long-term goal is **complete, lossless syntax parsing** for explicitly versioned languages, with a shared parsing runtime and language-specific frontends. Semantic analysis is a separate layer.
 
-> **Phase 2, S2.4.** The owned PEG interpreter supports transactional native recognition callbacks, cooperative cancellation and opt-in selective memoization for eligible rules, in addition to bounded lossless recovery. Valid and recovered results remain distinct. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
+> **Phase 2, S2.5.** The owned PEG interpreter supports transactional native recognition callbacks, cooperative cancellation and opt-in selective memoization for eligible rules, in addition to bounded lossless recovery. Runtime hardening adds explicit resource payload budgets, iterative grammar validation, parallel-session, allocation-fault and seeded property tests, plus a core benchmark. Valid and recovered results remain distinct. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
 
 ## Architecture direction
 
@@ -132,7 +132,7 @@ auto integer = g.native({1});
 
 - The binding and optional `shared_ptr<const void>` frontend lifetime pin are retained by the frozen grammar. Metadata-only native declarations still freeze for Phase 1 compatibility, but a reachable unbound native rule is rejected at parse preflight. Callback addresses and pins are not fingerprinted; bump the pinned grammar/frontend revision when changing callback semantics.
 - Every operation charges work and polls cancellation. Byte/token accesses and consumption are checked against the selected slice and the declared input mode. A nonzero `declared_lookahead_bytes` is an enforced maximum physical read/consume extent from hook entry in S2.4; zero means slice and work bounds only. Native token peeks return physical identities, ranges and classes; `peek_token_text()` returns owned spelling and charges work per byte. Token hooks explicitly handle trivia. A lexical error cannot be consumed as clean syntax.
-- Hooks may emit balanced structural nodes and consume source-backed leaves. They cannot close a caller node, insert synthetic leaves, commit a cut, directly publish diagnostics, or bypass the current transaction. Ordinary mismatch rolls back partial effects and contributes a failure candidate. A non-nullable hook returning success without byte progress is an internal error. Hook exceptions, contract violations and sticky fatal budget/cancellation errors cannot become ordinary PEG mismatch even when caught within the callback.
+- Hooks may emit balanced structural nodes and consume source-backed leaves. They cannot close a caller node, insert synthetic leaves, commit a cut, directly publish diagnostics, or bypass the current transaction. Ordinary mismatch rolls back partial effects and contributes a failure candidate. A non-nullable hook returning success without byte progress is an internal error. Hook exceptions, contract violations and sticky fatal budget/cancellation errors cannot become ordinary PEG mismatch even when caught within the callback. An escaping allocation or container capacity exception is a resource failure; other escaping callback exceptions are internal failures.
 - Native context reads require `NativeContextPolicy::checkpointed`; additional writes require `NativeSideEffects::transactional`. Context values are append-only; contextual input also supports mode/indent stack access and pushes/pops. These effects roll back through alternatives and predicates. `none` still permits ordinary transactional recognition output (nodes and consumed leaves), but not undeclared extra context effects. Recovery remains an explicit grammar boundary outside the hook.
 - Set `ParseOptions::cancellation` to a host-owned C++20 `std::stop_token` from a `std::stop_source`. Cancellation is polled in the interpreter and before/after callbacks, and can be requested during execution. CPU-only native loops must call `ctx.step()`. Native functions and contextual lexer callbacks are trusted, not sandboxed or forcibly preemptible; never retain the borrowed context or perform irreversible/external mutable effects. Nested PEG invocation from a callback, direct native recovery emission, cross-mode dispatch and dynamic plugin loading are not part of this first capability interface.
 
@@ -161,7 +161,7 @@ The lookahead and consuming reference can share recognition at the same input po
 - Only opted-in rule references are considered. Freeze rejects a request reaching native, cut or recovery expressions (including transitively through other rules). Native descriptor `memoizable` is still a metadata promise, not a proven replay contract. The runtime bypasses caching for contextual adapters or nonempty opaque session context. The root definition executed directly as the entrypoint is not a memoized reference.
 - Every table is local to one immutable source slice, frozen grammar, entrypoint, input adapter and options. The key adds the rule ID, absolute byte position and physical token cursor. No cross-parse/revision reuse exists; eligible rules cannot read context/modes or emit recovery/cut/native effects.
 - An entry owns success or ordinary failure, local expectations and causal failure changes, end position/cursor, and live CST events/leaves with fragment-relative indices. Replay rebases leaf indices and participates in normal transactions, including probes. Fatal outcomes are not stored.
-- Hits charge the original logical work, event count (including discarded events) and relative peak evaluator depth. If headroom is insufficient, evaluation runs normally to preserve the exact limit outcome/offset. This saves real recognition work while preserving the logical budget contract, not an asymptotic performance guarantee. Logical cancellation timing is cooperative and may differ with actual execution time.
+- Hits charge the original logical work, event and node counts (including discarded events), accounted syntax/checkpoint/failure payload and relative peak evaluator depth. Checkpoint charges are rebased to the current outer choice depth. If headroom is insufficient, evaluation runs normally to preserve the exact limit outcome/offset. This saves real recognition work while preserving the logical budget contract, not an asymptotic performance guarantee. Logical cancellation timing is cooperative and may differ with actual execution time.
 - The bounded table stops admitting new entries at either entry or accounted-byte capacity. Existing entries remain reusable; capacity misses run the ordinary evaluator. The byte accounting covers entry/key, index allowance, event/leaf values and expectation payloads, not exact allocator RSS. Test equivalence before extending eligibility or adding eviction/cross-revision reuse.
 
 ## Build and test
@@ -191,3 +191,64 @@ The consolidated architecture lives in the separate project archive `parser_docs
 The project is in its initial architecture and implementation stage. Please open an issue before undertaking substantial changes to core contracts or grammar APIs.
 
 **License not yet selected.** Before inviting contributions or accepting pull requests, add a `LICENSE` file and document the contribution terms. Publishing a repository publicly does not by itself grant others permission to reuse or redistribute its code.
+
+
+## S2.5 — bounded runtime and reproducible checks
+
+`ParseOptions::limits` applies to the selected immutable source slice and one parse invocation. Existing budgets retain their defaults (steps/events 1,000,000, expression frames 1,024, diagnostics/recovery actions 10,000, insertions 1,000). Newly added defaults:
+
+| Field | Default | Outcome reason when exceeded |
+|---|---:|---|
+| `max_input_bytes` | 64 MiB | `budget_input` |
+| `max_nodes` | 1,000,000 | `budget_nodes` |
+| `max_tree_bytes` | 256 MiB | `budget_tree_bytes` |
+| `max_context_entries` | 4,096 | `budget_context` |
+| `max_checkpoint_bytes` | 512 MiB | `budget_checkpoints` |
+| `max_failure_bytes` | 8 MiB | `budget_failure_bytes` |
+| `max_time_ms` | 0 (disabled) | `budget_time` |
+
+```cpp
+auto options = upe::parse::ParseOptions{language_key, "main", root_kind};
+options.limits.max_input_bytes = 1024 * 1024;
+options.limits.max_time_ms = 250;
+options.limits.max_nodes = 100000;
+options.limits.max_tree_bytes = 16 * 1024 * 1024;
+auto result = upe::parse::parse_full(slice, grammar, input, options);
+```
+
+- Node charges include structural and leaf nodes including missing elements, and all speculative construction. The effective node cap cannot exceed the 32-bit flat entry index capacity. Tree-byte accounting charges root storage plus event, arena entry, edge, leaf value and traversal-index payload; checkpoint-byte accounting charges every logical transaction snapshot, including conservative outer choice storage and lexical stack payload. Failure-byte accounting charges candidate and diagnostic payload. These cumulative allowances are never refunded, and memo replay charges equivalent logical payload. Values depend on the compiled C++ layout; they are not an exact current/peak RSS or allocator quota.
+- The live contextual mode, indent and native context entries share one bound. Contextual lexer return state is validated before use; native pushes are checked before growth. A trusted lexer/native function may allocate before returning to UPE; the engine does not sandbox its C++ code.
+- A positive time limit uses `steady_clock` with cooperative polling, including final flat CST validation/build. It is not a preemptive deadline or a guarantee about scheduling latency. Cancellation has priority when both are observed in the same poll. Memoization may affect actual clock/cancellation timing.
+- Input byte limits apply to the slice, not the whole backing snapshot or the cost of creating that snapshot. The demo CLI also checks the file read size before snapshot construction. Caller-side argument creation and arbitrary trusted callbacks are outside the managed parser budgets.
+- Fatal cancellation, limit, allocation/capacity or internal failure discards the whole private parser session without publishing a tree or speculative diagnostics. Allocation failure uses `limit_exceeded` with `allocation_failure` (the message may be empty to avoid allocating error text). This is best-effort reporting of C++ allocation/capacity exceptions, not a guarantee of recovery from OS process termination or arbitrary persistent system OOM.
+- Grammar validation uses iterative graph worklists for nullability, first-call cycles, cut scope and memo eligibility. The canonical length-prefixed, locale-independent fingerprint is now `fnv1a64-v2`: old v1 fingerprints are intentionally incompatible. It is a noncryptographic content fingerprint, not a collision-proof identity or code hash. Rebuild C++ consumers for the changed public layouts.
+- Frozen grammars, source snapshots and finished flat trees remain immutable and shareable; each session owns its mutable lexer/event/error/memo state. A mutable GrammarBuilder or a caller-supplied token array being concurrently modified is not supported. The shared-node storage comparison prototype is still not the parser's production storage path.
+- Fine-grained incremental parsing, language coverage, queries and optional extension capabilities are not introduced.
+
+### Hardening and longer local campaigns
+
+```bash
+bash scripts/test.sh --filter '^(grammar\.hardening|peg\.hardening\..*)$' --jobs 4
+bash scripts/test.sh --jobs 4
+
+# Debug campaign; accepts an iteration count and a decimal or hex seed.
+./build/debug/test_peg_hardening_fuzz 20000 0x5550453235
+./build/debug/test_peg_hardening_fuzz 20000 0x123456789abc
+
+# The same deterministic harness can be run with the sanitizer configuration.
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  bash scripts/test.sh --asan --jobs 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  ./build/asan/test_peg_hardening_fuzz 20000 0x5550453235
+```
+
+The default CTest run contains a 2,000-case seeded fuzz/property smoke run. Every generated failure prints its seed, case number and exact hex input; reproduce by running the same seed through that case index + 1. Grammar-aware inputs, arbitrary bytes, mutations, recovery, bounded slices, eager/contextual token inputs, exact source accounting, deterministic resource caps and memo/ordinary equivalence are checked. This is an original deterministic corpus, not a real-language conformance suite or a coverage-guided fuzzer.
+
+### Core benchmark
+
+```bash
+cmake --build build/debug --target bench_peg_core --parallel 4
+./build/debug/bench_peg_core 20
+```
+
+The opt-in executable prints CSV for scannerless valid, recovered and rejected-tail inputs, eager tokens and contextual tokens, each with memo disabled/enabled. It reports wall time, bytes/second, logical work and payload charges, final green metrics and memo statistics. The embedded fixture is synthetic: 200 `ab;` records, 200 `ab;a!;` pairs, or a malformed tail. Compare Debug and Release separately; do not infer production throughput, peak RSS, an asymptotic guarantee or a memo speedup from this harness.

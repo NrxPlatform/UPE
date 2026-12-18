@@ -239,3 +239,96 @@ ctest --test-dir build/clang-debug --output-on-failure
 ```
 
 Expected 10/10 focused and 57/57 aggregate per supported configuration. Only the Debug/focused commands were executed in the assistant environment for this stage. If leak detection is unavailable, record the reason separately; a detect_leaks=0 run is not leak acceptance. Next: S2.5 concurrency, resource, overflow/validation depth, malformed/fuzz/benchmark hardening; then S2.6 exact-revision acceptance.
+
+---
+
+# S2.5 — Resource limits, concurrency and hardening
+
+**2026-12-18 · Implementation complete; local Debug evidence; Phase 2 acceptance pending.** Maintainer supplied `100% tests passed, 0 tests failed out of 57` for S2.4 and authorized S2.5. The result does not specify compiler, build variant, branch, exact Git SHA or CI run. No other variant is inferred. The source is the original authoritative Phase 1 archive (SHA-256 `a90f272ead1ceb5b6c0fb38c5f3674ecf9b5dc6e4159663377af8b437119dadc`) plus S2.1–S2.3 overlays recorded above and `UPE-S2.4-patch.zip` (SHA-256 `414d95d9a43378692e0c3b2ef09f1c6bb675d7e714dd9fa59e545d4b0c8197db`). No newer merged source was supplied. A clean reconstruction was used to verify final implementation files. The architecture archive SHA-256 remains `ce4ab41b8f97805ba29714ae8007c3d30e410b6860d1efd3f2410e91f148d7c4`. Exact maintainer source SHA, worktree cleanliness and CI remain unverified.
+
+## Hardening policies and resolved integration risks
+
+- Extend `BudgetLimits` with selected slice size (64 MiB), cumulative created entries (1,000,000, additionally bounded by uint32 arena capacity), syntax/event payload (256 MiB), simultaneous combined lexical-mode/indent/native-context entries (4,096), cumulative checkpoint payload (512 MiB), cumulative failure/diagnostic payload (8 MiB), and optional elapsed milliseconds (0 disabled). Explicit distinct FailureReason values distinguish each limit from syntax failure. Existing step/event/depth/recovery/insertion/diagnostic caps remain. Zero means no allowance except for the intentionally disabled time limit. Direct source/snapshot construction and grammar builder registration are not managed parse allocations; CLI enforces input size before constructing a snapshot.
+- Resource accounting uses checked subtract-before-add/multiply; speculative node, event, tree, checkpoint and failure payload charges are never refunded. Tree charges account for root storage and logical event/flat entry/edge/leaf/traversal payload. Checkpoints account for transaction storage and lexical stacks plus a conservative bool and cut-revision allowance for each choice. Candidate/diagnostic accounting bounds large native expectation strings and repeated recovery output. The values are platform/ABI-dependent logical payload approximations, **not allocator-exact memory or peak RSS quotas**. Context is a live-entry cap checked before native writes and after trusted lexer returns; callbacks may allocate their own memory before the check.
+- Memo entries capture node, syntax/failure/checkpoint payload and checkpoint count as well as the original steps/events/relative peak depth. Outer choice-depth differences adjust the original checkpoint charge by the per-choice allowance times the number of captured checkpoints; all arithmetic and admission/replay headroom are checked. Insufficient replay budget goes through live evaluation to preserve precise resource failure behavior. The common equivalence helper now compares the new logical charges as well as all previously checked observables. Cache admission remains optional, bounded and session-local. Wall time and asynchronous cancellation are not required to have identical timing with/without replay.
+- Cancellation and optional elapsed-time polling continue through expression execution, native capabilities, lexer return, farthest-expectation merging/search, memo replay and flat arena validation/build/copy/width accumulation. Wall time is cooperative: arbitrary trusted C++ callback bodies, individual allocations, OS scheduling and destruction cannot be forcibly interrupted. The work counter measures logical parsing operations and does not count every machine instruction.
+- A fatal abort now discards the complete unpublished interpreter rather than attempting per-frame checkpoint restore after a possibly interrupted allocation. All mutable state was already private and RAII-owned; only ordinary PEG mismatch restores checkpoint state and potentially selects another branch. C++ `bad_alloc` and `length_error` from execution/capacity map to limit_exceeded/allocation_failure with allocation-minimal failure detail (message may be empty). Other callback exceptions remain internal_error. No partial tree or speculative diagnostics are returned. Actual system OOM/process kill, arbitrary callback exceptions before entering the API and nonstandard allocations outside the parser are outside this best-effort status guarantee. Fault injection is one-shot, not persistent OOM or proof of all allocator failure modes.
+- Iterative graph worklists replace recursive first-call and cut walks and repeated nullability passes. Nullability propagation counts each sequence dependency occurrence; first-call edge peeling rejects cycles, including references and nullable prefixes; cut traversal is keyed by expression plus dynamic-choice availability. Reverse dependency propagation rejects memo rules transitively reaching unsafe expressions. Grammar builder remains trusted native code; these changes do not impose an untrusted-grammar sandbox or promise linear complexity for every registration operation.
+- Fingerprint format changed from fnv1a64-v1 to fnv1a64-v2: former NUL-separated language fields and delimiter-joined arbitrary names were structurally ambiguous and default stream locale could change numeric encoding. Length-prefix arbitrary strings and use the classic locale. This changes fingerprint identity intentionally, not PEG semantics; any historical stored fingerprints need rebuilding. FNV-1a is still noncryptographic. Frozen definitions retain the same owner rules, explicit language revision and callback lifetime contract.
+- Flat arena build now polls and bounds uint32 entry indexing before allocation; reconstruction uses the already validated physical traversal directly, storage metric addition saturates instead of wrapping. The shared green prototype remains comparative only; no recursive shared-node destruction hardening/production promotion is claimed. C++ API layout/signature changes require recompilation. No fine-grained edit/reparse, language frontend, optional query/AST, graph/database, plugin loader or IDE/AI features introduced.
+- CI retains the existing Debug/Release/GCC/Clang/ASan+UBSan matrix and now requests leak detection plus fail-fast ASan/UBSan on GitHub Ubuntu. This workflow was edited, **not executed**. If the maintainer host cannot support leak detection, retain the explicit failure/probe and rerun with detect_leaks=0 without claiming leak safety. ThreadSanitizer has not been executed; parallel output-equivalence alone is not a race detector.
+
+## Executed verification (final code)
+
+Linux x86_64, Debian 13, GCC 14.2.0 (Debian 14.2.0-19), CMake/CTest 3.31.6, Unix Makefiles, `-g -std=gnu++20 -Wall -Wextra -Wpedantic -Werror`. Clean Debug reconstruction ran all 57 previous and six new CTest registrations. No skipped tests.
+
+| Configuration / execution | Result |
+|---|---|
+| GCC Debug aggregate | 63/63 PASS, 2.73 s CTest |
+| S2.5 test-runner filter | 6/6 PASS |
+| Clean isolated Debug build of test_peg_hardening_allocation | 1/1 PASS, only its own TU plus required libraries |
+| GCC Release | Not run — maintainer requested other variants locally |
+| GCC ASan + UBSan / leak detection | Not run — maintainer requested other variants locally; prior leak host restriction not resolved by this stage |
+| Clang Debug | Not run — maintainer requested other variants locally |
+| ThreadSanitizer / exact revision CI | Not run / unverified |
+
+| New CTest registration | Actual evidence |
+|---|---|
+| grammar.hardening | CORE-07/14/15/16: validate 50,000 nested wrappers; controlled default depth limit and successful 50,001-node flat tree at raised cap; 2,500 forward-reference chain and propagated nullable repetition; deep first-call recursion rejection; former NUL signature collision and custom-locale fingerprint check. |
+| peg.hardening.limits | CORE-05/08/14: slice cap, node/tree/checkpoint/failure byte limit boundaries with memo on/off (including different outer choice depth), oversized native expectations, combined context and malicious lexer state output, 10,000 alternatives, long 100,000-byte literal, overflow-adjacent atomic budget replay. |
+| peg.hardening.time | CORE-14: time exhaustion inside deliberately delayed native and lexer callbacks, sticky capability error, cancellation precedence, disabled/maximal time values, interruptible flat arena finalization polling. |
+| peg.hardening.allocation | CORE-12/14: one-shot replaceable scalar/array new faults at 200 observed allocation indices across memo-off/on executions of a recovered parse; 195 explicit allocation failures, five equivalent optional-cache fallbacks; no false match or leaked speculative publication. Counting is implementation/toolchain-dependent; no sanitizer claim. |
+| peg.hardening.concurrency | CORE-13/15, INCR-01/03/05/06: six jthreads, 60 iterations each, 1,440 serial-vs-parallel checks on shared immutable grammar/snapshot and scannerless, eager/contextual-token and native-state parses; independent cancellation and memo state; old/new revisions coexist and a retained red view pins a snapshot after external owners release. |
+| peg.hardening.fuzz | CORE-08–11/14/15: 2,000-case CTest smoke with arbitrary bytes, malformed UTF-8/NUL/BOM/CRLF, grammar-aware generation/mutation, sliced sources, strict/recovery mode, randomized resource caps, eager/contextual tokens, exact memo equivalence, independent scannerless recognition/repair oracle and red/leaf source coverage. |
+
+Synthetic CLI Debug build verified valid reconstruction (exit 0), malformed reconstruction including BOM/invalid UTF-8/NUL/CRLF (exit 1; identical bytes and PEG-003), and 64 MiB + 1-byte file rejection before snapshot construction (exit 2, no output).
+
+### Seeded campaign
+
+The fixture/corpus is versioned by the added `tests/test_peg_hardening_fuzz.cpp` and `tests/hardening_fixture.hpp`; RNG is std::mt19937_64 with explicit modulo selection. Each campaign case compares memo-off/on on the same immutable input. For untight token cases, contextual runs are also compared (semantic equivalence; contextual work differs by design). All cases test bounded counters and terminal outcome, successful/recovered physical and structural CST accounting, source identity and diagnostics. Deterministic resource caps may deliberately yield limit_exceeded; those are expected, not failed tests. A failure prints seed, index and input hex; reproduce through index+1 with the same seed. No external corpus or reference parsing runtime.
+
+| Campaign | Seed (hex) | Cases | Valid | Recovered | No match | Limited | Hits | Contextual pairs | Duration |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| CTest smoke, final focused run | 0x5550453235 | 2,000 | 548 | 35 | 1,064 | 353 | 5,308 | 800 | 0.872 s |
+| Extended A | 0x5550453235 | 20,000 | 5,489 | 271 | 10,667 | 3,573 | 53,281 | 8,000 | 9.994 s |
+| Extended B | 0x123456789abc | 20,000 | 5,485 | 266 | 10,691 | 3,558 | 53,233 | 8,000 | 9.828 s |
+
+Both extended Debug runs completed with **zero property/differential failures**. The smoke sequence overlaps the first extended campaign; counts are executions, not distinct inputs. Deterministic seeded property coverage is not a coverage-guided fuzz campaign, independent full PEG semantics oracle or real-language conformance evidence. Sanitized extended campaign remains maintainer work.
+
+### Measured core benchmark
+
+See [raw Debug CSV](phase2-s25-debug-benchmark.csv), generated by the final Debug `bench_peg_core 20` command. Timings include preflight/evaluation/publication and destruction of each parse result, exclude source/grammar/eager-token construction, and include only synthetic short records. Logical work/payload, final estimated flat storage, and memo stats are recorded per parse. Measured scannerless valid in this run: 0.100538 s (119,358 bytes/s) memo-off versus 0.115242 s (104,129 bytes/s) memo-on across 20 parses of 600 bytes; 3,418 logical steps both, 200 cache hits per enabled parse. Scannerless malformed-recovery: 0.392121 s off versus 0.313099 s on for 20 parses of 1,200 bytes, 400 enabled hits per parse. This is a small noisy Debug baseline, **not evidence of a production speedup or SLA**. No peak RSS measurement, optimized build, concurrent scaling benchmark, or real-language corpus is claimed.
+
+## Incremental readiness trace (not fine-grained reparse)
+
+| ID | Current supporting test evidence |
+|---|---|
+| INCR-01 | source.snapshot, syntax.red_view, peg.hardening.concurrency |
+| INCR-02 | source.encoding, source.unicode, peg.recovery.bytes, peg.hardening.fuzz |
+| INCR-03 | peg.hardening.concurrency |
+| INCR-04 | parse.control, lexer.checkpoint, peg.contextual, peg.native.context, peg.recovery.transactions |
+| INCR-05 | syntax.red_view, peg.hardening.concurrency |
+| INCR-06 | peg.memo.equivalence/oracle, peg.hardening.concurrency/fuzz |
+
+These are readiness checks exercised locally; formal IR recording is S2.6. No IF implementation/capability is claimed.
+
+## Reproduction and S2.6 entry
+
+From repository root after applying the S2.5 overlay to the accepted S2.4 source:
+
+```bash
+bash scripts/test.sh --filter '^(grammar\.hardening|peg\.hardening\..*)$' --jobs 4
+bash scripts/test.sh --jobs 4
+bash scripts/test.sh --release --jobs 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 bash scripts/test.sh --asan --jobs 4
+CXX=clang++ cmake -S . -B build/clang-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build/clang-debug --target upe_tests --parallel 4
+ctest --test-dir build/clang-debug --output-on-failure
+./build/debug/test_peg_hardening_fuzz 20000 0x5550453235
+./build/debug/test_peg_hardening_fuzz 20000 0x123456789abc
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./build/asan/test_peg_hardening_fuzz 20000 0x5550453235
+cmake --build build/debug --target bench_peg_core --parallel 4
+./build/debug/bench_peg_core 20
+```
+
+Expected 6/6 focused and 63/63 aggregate in supported configurations; counts alone do not prove G3. Record exact merged Git SHA/branch/worktree cleanliness, compiler/flags, tests/skips, leak detection, fuzz seeds/duration, CI run, review CORE-01 through CORE-16 against authoritative contracts, Phase 1 carry-forward P1.4f/g and record INCR-01–06 readiness. Optional TSAN on a supported host strengthens CORE-13; it is not implied by Debug concurrency. S2.6 is **acceptance, not another parser feature implementation batch**. G1/G3 and Phase 2 remain pending; no language completeness or IF acceptance.

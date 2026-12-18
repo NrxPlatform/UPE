@@ -5,7 +5,7 @@
 namespace fixture {
 inline ParseOptions memo_options() { auto o=options(); o.memo.enabled=true; return o; }
 inline void equal_range(ByteRange a,ByteRange b) { CHECK(a.begin==b.begin && a.end==b.end); }
-inline void equivalent(const ParseResult& a,const ParseResult& b) {
+inline void equivalent_observable(const ParseResult& a,const ParseResult& b) {
   CHECK(a.outcome.status==b.outcome.status && a.outcome.complete==b.outcome.complete &&
         a.outcome.token_cursor==b.outcome.token_cursor);
   equal_range(a.consumed,b.consumed);
@@ -38,10 +38,15 @@ inline void equivalent(const ParseResult& a,const ParseResult& b) {
       equal_range(x.recovery->skipped,y.recovery->skipped);
     }
   }
+}
+inline void equivalent(const ParseResult& a,const ParseResult& b) {
+  equivalent_observable(a,b);
   CHECK(a.budget.steps==b.budget.steps && a.budget.events==b.budget.events &&
         a.budget.diagnostics==b.budget.diagnostics &&
         a.budget.depth==b.budget.depth && a.budget.peak_depth==b.budget.peak_depth &&
-        a.budget.recovery_actions==b.budget.recovery_actions && a.budget.insertions==b.budget.insertions);
+        a.budget.recovery_actions==b.budget.recovery_actions && a.budget.insertions==b.budget.insertions &&
+        a.budget.nodes==b.budget.nodes && a.budget.checkpoint_bytes==b.budget.checkpoint_bytes &&
+        a.budget.checkpoint_count==b.budget.checkpoint_count && a.budget.failure_bytes==b.budget.failure_bytes && a.budget.tree_bytes==b.budget.tree_bytes);
 }
 inline ParseResult compare(SourceSlice source,std::shared_ptr<const FrozenGrammar> grammar,
                            Input input, ParseOptions enabled=memo_options()) {
