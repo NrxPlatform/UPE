@@ -23,13 +23,14 @@ struct RuleHandle { RuleId id; std::uint64_t owner{}; };
 struct LanguageKey { std::string language, version, profile, revision;
   bool operator==(const LanguageKey&) const = default;
 };
-enum class ExpressionKind { token, literal, sequence, ordered_choice, optional, repeat, one_or_more, and_predicate, not_predicate, reference, eof, cut, node, native_rule };
+enum class ExpressionKind { token, literal, sequence, ordered_choice, optional, repeat, one_or_more, and_predicate, not_predicate, reference, eof, cut, node, native_rule, bounded_repeat };
 struct Expression {
   ExpressionKind kind{};
   std::vector<ExprId> operands;
   std::uint32_t kind_id{}; // token, syntax or native id depending on expression
   RuleHandle reference{};
   std::string bytes;
+  std::uint32_t min_occurs{}, max_occurs{};
 };
 // Native functions are not executed by this API. These are static promises that
 // the Phase 2 dispatcher must enforce at the session boundary.
@@ -91,6 +92,7 @@ public:
   ExprId choice(std::vector<ExprId> operands);
   ExprId optional(ExprId operand);
   ExprId repeat(ExprId operand);
+  ExprId repeat(ExprId operand, std::uint32_t min, std::uint32_t max);
   ExprId one_or_more(ExprId operand);
   ExprId and_predicate(ExprId operand);
   ExprId not_predicate(ExprId operand);

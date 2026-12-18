@@ -28,7 +28,7 @@ inline void failed(const ParseResult& r, Status status, FailureReason reason) {
   CHECK(r.outcome.failure->reason == reason && !r.tree && r.outcome.token_cursor == 0);
   CHECK(r.consumed.begin == r.input.range().begin && r.consumed.end == r.consumed.begin);
   CHECK(r.budget.depth == 0);
-  if (status != Status::no_match) CHECK(r.diagnostics.empty());
+  if (status != Status::no_match && status != Status::committed_failure) CHECK(r.diagnostics.empty());
 }
 inline void success(const ParseResult& r) {
   CHECK(r.outcome.status == Status::success && r.outcome.complete && !r.outcome.failure);

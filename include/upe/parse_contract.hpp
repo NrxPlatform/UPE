@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
 namespace upe::parse {
 enum class Status { success, recovered, no_match, committed_failure, limit_exceeded, cancelled, internal_error, unsupported_configuration };
 enum class FailureReason { none, unexpected_input, committed_choice, budget_steps, budget_events, budget_diagnostics, budget_depth, cancelled, unsupported_configuration, internal_error };
@@ -50,12 +51,16 @@ struct Checkpoint {
   std::uint64_t generation{};
   std::vector<bool> choice_cuts;
   LexerState lexer_state;
+  // Sparse revision data for choices that have reached a cut.
+  std::vector<std::pair<std::size_t,std::uint64_t>> cut_counts;
 };
-struct ChoiceFrame { bool cut{}; };
+struct ChoiceFrame { bool cut{}; std::uint64_t cut_count{}; };
 // Cursor and contextual state are deliberately local to a session; the PEG executor uses a separate structured event sink.
 class SessionContracts final {
 public:
   explicit SessionContracts(BudgetLimits limits = {});
+  SessionContracts(const SessionContracts&) = delete;
+  SessionContracts& operator=(const SessionContracts&) = delete;
   Checkpoint checkpoint() const;
   void restore(Checkpoint mark); // rollback only speculative state; budget charges never refunded
   void advance(std::size_t cursor);
@@ -69,6 +74,9 @@ public:
   const std::vector<upe::Diagnostic>& committed_diagnostics() const noexcept { return committed_; }
   // Explicit reset for a fresh parse/recovery boundary.
   void clear_failure_tracking();
+  // Predicate-local expectations can be moved aside without touching committed diagnostics.
+  std::optional<FailureCandidate> take_expectations() noexcept;
+  void restore_expectations(std::optional<FailureCandidate> saved) noexcept;
   std::size_t cursor() const noexcept { return cursor_; }
   void emit(upe::CstEvent event);
   void diagnose(upe::Diagnostic diagnostic);
@@ -76,7 +84,10 @@ public:
   void begin_choice();
   void commit_choice(); // PEG cut: nearest dynamically enclosing choice
   bool current_choice_committed() const;
+  std::uint64_t current_choice_cut_count() const noexcept;
+  std::size_t choice_depth() const noexcept { return choices_.size(); }
   void end_choice();
+  const std::vector<std::uint64_t>& context() const noexcept { return context_; }
   const std::vector<upe::CstEvent>& events() const noexcept { return events_; }
   const std::vector<upe::Diagnostic>& diagnostics() const noexcept { return diagnostics_; }
   const BudgetState& budget() const noexcept { return budget_; }

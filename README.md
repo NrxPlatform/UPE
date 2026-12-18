@@ -2,7 +2,7 @@
 
 A native C++ project to build an independently implemented, multi-language syntax parsing engine. The long-term goal is **complete, lossless syntax parsing** for explicitly versioned languages, with a shared parsing runtime and language-specific frontends. Semantic analysis is a separate layer.
 
-> **Phase 2, S2.1.** The owned PEG interpreter runs synthetic grammars over byte slices or eager token streams. Successful matches return a lossless flat CST. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
+> **Phase 2, S2.2.** The owned PEG interpreter runs synthetic grammars over byte slices, eager token streams or a trusted contextual lexer. Transactional control flow and cut propagation are implemented. Successful matches return a lossless flat CST. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
 
 ## Architecture direction
 
@@ -54,13 +54,16 @@ int main() {
 - Pass the exact frozen language key, entrypoint and a nonzero root syntax kind. Bind a nonzero numeric token language and revision before freeze. This mapping also qualifies the literal kind in byte mode.
 - Use `Scannerless{literal_kind}` for exact byte literals or `TokenInput{elements}` for eager tokens. The borrowed elements must cover the selected slice contiguously on the identical snapshot. Trivia is preserved and skipped during recognition. Error elements cannot match regular tokens. Synthetic inputs are rejected.
 - Every successful parse consumes the selected slice completely, even without an explicit EOF expression. The result owns the snapshot and grammar. Byte spans are absolute. The token cursor counts physical elements including trivia and stays zero in byte mode.
-- The runtime supports sequence, ordered choice, references, EOF, node wrappers and mode-appropriate terminals. Unsupported reachable operators or input configurations return `unsupported_configuration`. Syntax mismatches return `no_match` with a diagnostic. Only success publishes a tree in S2.1.
+- The runtime supports sequence, ordered choice, references, EOF, node wrappers, mode-appropriate terminals, optional, zero-or-more, one-or-more, bounded repetition, positive/negative lookahead and cut. Repetition is greedy and never gives back successful iterations. Use `g.repeat(expr, min, max)` for finite inclusive occurrence bounds (including zero); finite nullable bodies are allowed, but unbounded nullable bodies are rejected.
+- A cut commits the nearest dynamically enclosing choice. Committed failures cannot fall through alternatives or be swallowed by optional/repetition. Lookahead always restores speculative state, including cuts and expectation candidates; a negative probe succeeds only on ordinary mismatch. A committed failure inside a probe makes the probe fail ordinarily without exporting the commitment.
+- Use `ContextualInput{next, initial_modes, initial_indents}` for token-oriented grammars that require contextual lexing. The trusted function pointer `next` receives the selected source slice and read-only lexer state, returning a `LexedToken` containing one physical element and its next state. Each element must consume at least one byte within the slice, on the same snapshot and token namespace. Mode and indentation changes commit only on consumption and are restored on rollback. Callbacks must be deterministic, have no external side effects, and may be invoked repeatedly at the same state. Zero-width lexical events, mixed byte/token modes and arbitrary native grammar hooks are not yet supported.
+- Unsupported reachable operators or configurations return `unsupported_configuration`. Ordinary syntax mismatches return `no_match` (PEG-001); committed failures return `committed_failure` (PEG-002). Malformed lexer results and exceptions return `internal_error`. Only success publishes a tree; recovery is deferred to S2.3.
 - Use builder-returned expression handles. The builder is movable and noncopyable. Handles follow a move. Recompile C++ consumers after applying this stage.
 
 ## Build and test
 
 ```sh
-bash scripts/test.sh --filter '^peg\.choice$'
+bash scripts/test.sh --filter '^peg\.cuts$'
 bash scripts/test.sh --filter '^(grammar\.ownership|peg\..*|contract\.smoke)$'
 bash scripts/test.sh
 bash scripts/test.sh --release
@@ -71,8 +74,8 @@ For direct CMake use, build the desired executable before invoking CTest. Each f
 
 ```sh
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-cmake --build build/debug --target test_peg_choice -j 2
-ctest --test-dir build/debug -R '^peg\.choice$' --output-on-failure
+cmake --build build/debug --target test_peg_cuts -j 2
+ctest --test-dir build/debug -R '^peg\.cuts$' --output-on-failure
 cmake --build build/debug --target upe_tests -j 2
 ctest --test-dir build/debug --output-on-failure
 ```

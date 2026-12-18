@@ -34,18 +34,31 @@ bool BudgetState::enter_rule() {
 void BudgetState::exit_rule() { if (depth == 0) throw std::logic_error("rule depth underflow"); --depth; }
 SessionContracts::SessionContracts(BudgetLimits limits) : generation_(next_session.fetch_add(1)) { budget_.limits = limits; }
 Checkpoint SessionContracts::checkpoint() const {
-  Checkpoint mark{cursor_, events_.size(), diagnostics_.size(), context_.size(), choices_.size(), generation_, {}, lexer_};
-  for (const auto& frame : choices_) mark.choice_cuts.push_back(frame.cut);
+  Checkpoint mark{cursor_, events_.size(), diagnostics_.size(), context_.size(), choices_.size(), generation_, {}, lexer_, {}};
+  mark.choice_cuts.reserve(choices_.size());
+  for (std::size_t i = 0; i < choices_.size(); ++i) {
+    mark.choice_cuts.push_back(choices_[i].cut);
+    if (choices_[i].cut) mark.cut_counts.emplace_back(i, choices_[i].cut_count);
+  }
   return mark;
 }
 void SessionContracts::restore(Checkpoint mark) {
   if (mark.generation != generation_ || mark.event_mark > events_.size() || mark.diagnostic_mark > diagnostics_.size() || mark.context_mark > context_.size() || mark.choice_depth > choices_.size() || mark.choice_cuts.size() != mark.choice_depth)
     throw std::invalid_argument("invalid/foreign/stale checkpoint");
+  std::size_t count = 0;
+  for (std::size_t i = 0; i < mark.choice_depth; ++i) {
+    if (!mark.choice_cuts[i]) continue;
+    if (count >= mark.cut_counts.size() || mark.cut_counts[count].first != i || !mark.cut_counts[count].second)
+      throw std::invalid_argument("invalid checkpoint cut counts");
+    ++count;
+  }
+  if (count != mark.cut_counts.size()) throw std::invalid_argument("invalid checkpoint cut counts");
   cursor_ = mark.cursor;
   lexer_ = std::move(mark.lexer_state);
   events_.resize(mark.event_mark); diagnostics_.resize(mark.diagnostic_mark);
   context_.resize(mark.context_mark); choices_.resize(mark.choice_depth);
-  for (std::size_t i = 0; i < mark.choice_depth; ++i) choices_[i].cut = mark.choice_cuts[i];
+  for (auto& frame : choices_) frame = {};
+  for (auto [i, cuts] : mark.cut_counts) choices_[i] = {true, cuts};
 }
 void SessionContracts::advance(std::size_t cursor) { if (cursor < cursor_) throw std::invalid_argument("cursor moved backwards without restore"); cursor_ = cursor; }
 void SessionContracts::set_lexer_state(LexerState state) {
@@ -66,6 +79,12 @@ void SessionContracts::commit_failure(upe::Diagnostic diagnostic) {
   committed_.push_back(std::move(diagnostic));
 }
 void SessionContracts::clear_failure_tracking() { farthest_.reset(); committed_.clear(); }
+std::optional<FailureCandidate> SessionContracts::take_expectations() noexcept {
+  return std::exchange(farthest_, std::nullopt);
+}
+void SessionContracts::restore_expectations(std::optional<FailureCandidate> saved) noexcept {
+  farthest_ = std::move(saved);
+}
 void SessionContracts::emit(upe::CstEvent event) {
   if (!budget_.charge_event()) throw std::length_error("event budget exceeded");
   events_.push_back(event);
@@ -76,7 +95,17 @@ void SessionContracts::diagnose(upe::Diagnostic diagnostic) {
 }
 void SessionContracts::push_context(std::uint64_t value) { context_.push_back(value); }
 void SessionContracts::begin_choice() { choices_.push_back({}); }
-void SessionContracts::commit_choice() { if (choices_.empty()) throw std::logic_error("cut requires choice"); choices_.back().cut = true; }
+void SessionContracts::commit_choice() {
+  if (choices_.empty()) throw std::logic_error("cut requires choice");
+  auto& frame = choices_.back();
+  if (frame.cut_count == std::numeric_limits<std::uint64_t>::max())
+    throw std::overflow_error("cut count overflow");
+  ++frame.cut_count;
+  frame.cut = true;
+}
+std::uint64_t SessionContracts::current_choice_cut_count() const noexcept {
+  return choices_.empty() ? 0 : choices_.back().cut_count;
+}
 bool SessionContracts::current_choice_committed() const { return !choices_.empty() && choices_.back().cut; }
 void SessionContracts::end_choice() { if (choices_.empty()) throw std::logic_error("choice underflow"); choices_.pop_back(); }
 bool SessionContracts::step() { return budget_.charge_step(); }

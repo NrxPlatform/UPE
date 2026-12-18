@@ -96,6 +96,11 @@ UNARY(one_or_more, one_or_more)
 UNARY(and_predicate, and_predicate)
 UNARY(not_predicate, not_predicate)
 #undef UNARY
+ExprId GrammarBuilder::repeat(ExprId operand, std::uint32_t min, std::uint32_t max) {
+  if (min > max) throw std::invalid_argument("invalid bounded repetition range");
+  Expression e; e.kind = ExpressionKind::bounded_repeat; e.operands = {operand};
+  e.min_occurs = min; e.max_occurs = max; return add(std::move(e));
+}
 ExprId GrammarBuilder::ref(RuleHandle rule) { own(rule); Expression e; e.kind = ExpressionKind::reference; e.reference = rule; return add(std::move(e)); }
 ExprId GrammarBuilder::eof() { Expression e; e.kind = ExpressionKind::eof; return add(std::move(e)); }
 ExprId GrammarBuilder::cut() { Expression e; e.kind = ExpressionKind::cut; return add(std::move(e)); }
@@ -148,6 +153,7 @@ ValidationReport GrammarBuilder::validate() const {
       case ExpressionKind::sequence: return std::all_of(e.operands.begin(), e.operands.end(), [&](ExprId id) { return id.value < nullable.size() && nullable[id.value]; });
       case ExpressionKind::ordered_choice: return std::any_of(e.operands.begin(), e.operands.end(), [&](ExprId id) { return id.value < nullable.size() && nullable[id.value]; });
       case ExpressionKind::node: case ExpressionKind::one_or_more: return child(0);
+      case ExpressionKind::bounded_repeat: return e.min_occurs == 0 || child(0);
       case ExpressionKind::reference: { const auto it = definitions.find(e.reference.id.value); return it != definitions.end() && it->second.value < nullable.size() && nullable[it->second.value]; }
       case ExpressionKind::native_rule: { const auto it = std::find_if(natives_.begin(), natives_.end(), [&](const auto& n) { return n.id.value == e.kind_id; }); return it != natives_.end() && it->may_match_empty; }
       default: return false;
@@ -166,6 +172,7 @@ ValidationReport GrammarBuilder::validate() const {
     if (id.value >= expressions_.size() || !visited.insert(id.value).second) return;
     const auto& e = expressions_[id.value];
     if (e.kind == ExpressionKind::reference) { targets.insert(e.reference.id.value); return; }
+    if (e.kind == ExpressionKind::bounded_repeat && e.max_occurs == 0) return;
     if (e.kind == ExpressionKind::sequence) {
       for (const auto child : e.operands) { first(child, targets, visited); if (child.value >= nullable.size() || !nullable[child.value]) break; }
     } else for (const auto child : e.operands) first(child, targets, visited);
@@ -233,6 +240,7 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
   for (const auto& e : expressions_) {
     signature << "E" << static_cast<int>(e.kind) << ':' << e.kind_id << ':' << e.reference.id.value << ':' << e.bytes.size() << ':' << e.bytes << ':';
     for (auto operand : e.operands) signature << operand.value << ',';
+    if (e.kind == ExpressionKind::bounded_repeat) signature << "B" << e.min_occurs << ':' << e.max_occurs;
     signature << ';';
   }
   std::vector<std::pair<std::string, RuleId>> sorted(entrypoints_.begin(), entrypoints_.end());
