@@ -30,6 +30,7 @@ struct ParseOptions {
   std::string entrypoint;
   SyntaxKind root_kind{};
   BudgetLimits limits{};
+  bool recover_errors{true}; // only explicitly declared recovery boundaries
 };
 
 struct ParseResult {

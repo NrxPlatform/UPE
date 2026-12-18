@@ -20,6 +20,8 @@ Validated validate(const SourceSnapshot& source, ByteRange bounds, std::span<con
   bool complete=false;
   for (const auto& e : events) {
     if (complete) throw std::invalid_argument("events after root");
+    if (e.error_node && e.type != CstEventType::start_node)
+      throw std::invalid_argument("error flag on non-node event");
     switch(e.type) {
       case CstEventType::start_node:
         if(e.kind==0) throw std::invalid_argument("zero node kind");
@@ -85,7 +87,7 @@ FlatGreenTree FlatGreenTree::build_slice(const SourceSlice& slice,
       if(t.entries_.size()>=std::numeric_limits<std::uint32_t>::max())
         throw std::overflow_error("arena index overflow");
       const auto idx=static_cast<std::uint32_t>(t.entries_.size());
-      t.entries_.push_back({e.kind,0,0,false,{}});
+      t.entries_.push_back({e.kind,0,0,false,{},e.error_node});
       if(!stack.empty()) t.entries_[stack.back()].children.push_back(idx);
       else t.root_=idx;
       stack.push_back(idx);
@@ -122,6 +124,7 @@ std::string FlatGreenTree::reconstruct() const {
 }
 ByteOffset FlatGreenTree::width() const noexcept { return entries_[root_].width; }
 ByteRange FlatGreenTree::leaf_range(std::size_t i) const { return range_from(leaves_,traversal_,i); }
+LexicalElement FlatGreenTree::leaf(std::size_t i) const { return leaves_.at(traversal_.at(i)); }
 GreenMetrics FlatGreenTree::metrics() const noexcept {
   GreenMetrics m;
   m.leaves=leaves_.size();
@@ -143,10 +146,10 @@ SharedGreenTree SharedGreenTree::build(std::shared_ptr<const SourceSnapshot> sou
   t.source_=std::move(source);
   t.leaves_.assign(leaves.begin(), leaves.end());
   t.traversal_=v.traversal;
-  struct Frame { SyntaxKind kind; std::vector<std::shared_ptr<const Node>> children; };
+  struct Frame { SyntaxKind kind; std::vector<std::shared_ptr<const Node>> children; bool error_node; };
   std::vector<Frame> stack;
   for(const auto& e: events) {
-    if(e.type==CstEventType::start_node) stack.push_back({e.kind,{}});
+    if(e.type==CstEventType::start_node) stack.push_back({e.kind,{},e.error_node});
     else if(e.type==CstEventType::leaf) {
       const auto r=t.leaves_[e.leaf_index].range();
       stack.back().children.push_back(std::make_shared<const Node>(0,e.leaf_index,r.end-r.begin,
@@ -155,7 +158,7 @@ SharedGreenTree SharedGreenTree::build(std::shared_ptr<const SourceSnapshot> sou
       Frame frame=std::move(stack.back()); stack.pop_back();
       ByteOffset w=0;
       for(const auto& child:frame.children) w=checked_add(w,child->width);
-      auto node=std::make_shared<const Node>(frame.kind,0,w,false,std::move(frame.children));
+      auto node=std::make_shared<const Node>(frame.kind,0,w,false,std::move(frame.children),frame.error_node);
       if(stack.empty()) t.root_=std::move(node);
       else stack.back().children.push_back(std::move(node));
     }

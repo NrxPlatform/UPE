@@ -11,7 +11,7 @@ Outcome make_outcome(Status status, std::uint64_t cursor, bool complete, std::op
     throw std::invalid_argument("successful result must be complete");
   if (status != Status::success && status != Status::recovered && complete)
     throw std::invalid_argument("unsuccessful result cannot be complete");
-  if (status == Status::limit_exceeded && (!failure || (failure->reason != FailureReason::budget_steps && failure->reason != FailureReason::budget_events && failure->reason != FailureReason::budget_diagnostics && failure->reason != FailureReason::budget_depth)))
+  if (status == Status::limit_exceeded && (!failure || (failure->reason != FailureReason::budget_steps && failure->reason != FailureReason::budget_events && failure->reason != FailureReason::budget_diagnostics && failure->reason != FailureReason::budget_depth && failure->reason != FailureReason::budget_recovery)))
     throw std::invalid_argument("resource-limit result needs a budget failure");
   if (status == Status::unsupported_configuration &&
       (!failure || failure->reason != FailureReason::unsupported_configuration))
@@ -27,6 +27,8 @@ bool charge(std::uint64_t& counter, std::uint64_t limit) { if (counter >= limit)
 bool BudgetState::charge_step() { return charge(steps, limits.max_steps); }
 bool BudgetState::charge_event() { return charge(events, limits.max_events); }
 bool BudgetState::charge_diagnostic() { return charge(diagnostics, limits.max_diagnostics); }
+bool BudgetState::charge_recovery() { return charge(recovery_actions, limits.max_recovery_actions); }
+bool BudgetState::charge_insertion() { return charge(insertions, limits.max_insertions); }
 bool BudgetState::enter_rule() {
   if (depth >= limits.max_depth) return false;
   ++depth; if (peak_depth < depth) peak_depth = depth; return true;

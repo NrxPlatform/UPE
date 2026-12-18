@@ -22,10 +22,20 @@ The five implementation stages each ship as a single overlay. S2.6 collects fina
 - [x] Implement nearest-choice cuts; propagate committed failures through references, sequences, choices, optional/repetition. Keep successful inner commitments local. Publish a causal committed diagnostic only at the terminal boundary.
 - [x] Add trusted contextual token adapter; test mode/indent changes, trivia, source identity, slice bounds, malformed results and thrown exceptions across rollback.
 - [x] Add independent tests and an exhaustive short-input oracle for control-flow composition; retain aggregate execution.
-- [ ] S2.2 maintainer review and local verification on the merged revision; full acceptance remains S2.6.
+- [x] Maintainer reported 39/39 passing and requested S2.3. Compiler/configuration details, exact Git revision and CI were not supplied; full acceptance remains S2.6.
+
+## S2.3 — lossless CST and recovery integration
+
+- [x] Add frozen, fingerprinted recovery profiles for scannerless and token adapters. Reject invalid modes, kinds and nullable unbounded recovery operands.
+- [x] Execute explicit recovery boundaries, synchronize before delimiters or EOF, preserve skipped bytes/trivia in marked error nodes, and optionally insert one zero-width expected leaf.
+- [x] Distinguish full recovered results and structured PEG-003 diagnostics from clean matches and terminal failures. Provide strict mode.
+- [x] Roll back abandoned repairs, diagnostics and contextual lexer changes; confine lookahead and preserve caller cuts across repair.
+- [x] Enforce safe progress, profile skip bounds, monotonic recovery/insertion/work/event/diagnostic budgets and explicit resource failure.
+- [x] Expose retained red leaf identity/class, error/missing markers, parent/index, source bytes and range navigation; retain the flat green storage baseline.
+- [x] Add independent focused tests, deterministic malformed-input oracle and synthetic tree dump/reconstruction CLI. Extend CORE-05, CORE-09–11, CORE-14/15.
+- [ ] S2.3 maintainer verification and review on merged revision. Full acceptance remains S2.6.
 
 ## Remaining stages
-- [ ] S2.3 — richer red leaf navigation, recovery boundaries, synchronization, retained malformed bytes, zero-width insertions, diagnostic policy and tree dump/reconstruction CLI. Complete CORE-09–11.
 - [ ] S2.4 — trusted native callback binding and enforcement, context dependencies, cancellation, bounded selective memoization and measured hit/replay equivalence. CORE-05, 08, 14, 16.
 - [ ] S2.5 — remaining resource limits, grammar-validation depth, allocation and overflow hardening, concurrency, determinism, properties, fuzz campaigns, core benchmark harness and sanitizer evidence. CORE-12–16.
 - [ ] S2.6 — review CORE-01–16, G1/G3, INCR-01–06 readiness, consumer evidence and limitations on the exact Git revision. Record CI run, reviewer and decision.

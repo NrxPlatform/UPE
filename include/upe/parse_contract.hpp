@@ -9,7 +9,7 @@
 #include <utility>
 namespace upe::parse {
 enum class Status { success, recovered, no_match, committed_failure, limit_exceeded, cancelled, internal_error, unsupported_configuration };
-enum class FailureReason { none, unexpected_input, committed_choice, budget_steps, budget_events, budget_diagnostics, budget_depth, cancelled, unsupported_configuration, internal_error };
+enum class FailureReason { none, unexpected_input, committed_choice, budget_steps, budget_events, budget_diagnostics, budget_depth, cancelled, unsupported_configuration, internal_error, budget_recovery };
 struct FailureDetail {
   FailureReason reason{FailureReason::none};
   std::size_t offset{};
@@ -36,13 +36,15 @@ struct FailureCandidate {
   std::size_t byte_offset{};
   std::vector<std::string> expected;
 };
-struct BudgetLimits { std::uint64_t max_steps{1'000'000}, max_events{1'000'000}, max_diagnostics{10'000}, max_depth{1'024}; };
+struct BudgetLimits { std::uint64_t max_steps{1'000'000}, max_events{1'000'000}, max_diagnostics{10'000}, max_depth{1'024}; std::uint64_t max_recovery_actions{10'000}, max_insertions{1'000}; };
 struct BudgetState {
   BudgetLimits limits;
-  std::uint64_t steps{}, events{}, diagnostics{}, depth{}, peak_depth{};
+  std::uint64_t steps{}, events{}, diagnostics{}, depth{}, peak_depth{}, recovery_actions{}, insertions{};
   bool charge_step();
   bool charge_event();
   bool charge_diagnostic();
+  bool charge_recovery();
+  bool charge_insertion();
   bool enter_rule();
   void exit_rule();
 };
@@ -93,6 +95,8 @@ public:
   const BudgetState& budget() const noexcept { return budget_; }
   bool step();
   bool charge_event() { return budget_.charge_event(); }
+  bool charge_recovery() { return budget_.charge_recovery(); }
+  bool charge_insertion() { return budget_.charge_insertion(); }
   bool enter_rule();
   void exit_rule();
 private:

@@ -2,6 +2,7 @@
 #include "upe/cst.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace upe {
@@ -20,6 +21,7 @@ public:
   void rollback(BuilderCheckpoint checkpoint);
   void commit(BuilderCheckpoint checkpoint); // topmost checkpoint only
   void start(SyntaxKind kind);
+  void start_error(SyntaxKind kind);
   void leaf(std::size_t index);
   void finish();
   const std::vector<CstEvent>& events() const noexcept { return events_; }
@@ -48,13 +50,24 @@ public:
   explicit RedNode(std::shared_ptr<const FlatGreenTree> tree);
   SyntaxKind kind() const;
   bool is_leaf() const;
+  bool is_error() const; // direct error node or error leaf; not a subtree aggregate
+  bool is_missing() const;
+  LexicalElement leaf() const; // throws if structural node; retains source
+  std::shared_ptr<const SourceSnapshot> snapshot() const noexcept { return tree_->snapshot(); }
+  std::string_view bytes() const; // borrowed from the retained immutable tree
+  std::optional<RedNode> parent() const;
+  std::optional<std::size_t> child_index() const;
   ByteRange range() const;
   std::size_t child_count() const;
   RedNode child(std::size_t ordinal) const;
+  std::vector<RedNode> children() const; // single pass over sibling widths
 private:
-  RedNode(std::shared_ptr<const FlatGreenTree> tree, std::uint32_t index, ByteOffset offset);
+  struct Ancestor { std::uint32_t index; ByteOffset offset; std::size_t child_index; };
+  RedNode(std::shared_ptr<const FlatGreenTree> tree, std::uint32_t index, ByteOffset offset,
+          std::vector<Ancestor> ancestors);
   std::shared_ptr<const FlatGreenTree> tree_;
   std::uint32_t index_{};
   ByteOffset offset_{};
+  std::vector<Ancestor> ancestors_;
 };
 } // namespace upe

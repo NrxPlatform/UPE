@@ -106,6 +106,25 @@ ExprId GrammarBuilder::eof() { Expression e; e.kind = ExpressionKind::eof; retur
 ExprId GrammarBuilder::cut() { Expression e; e.kind = ExpressionKind::cut; return add(std::move(e)); }
 ExprId GrammarBuilder::node(std::uint32_t kind, ExprId operand) { Expression e; e.kind = ExpressionKind::node; e.kind_id = kind; e.operands = {operand}; return add(std::move(e)); }
 ExprId GrammarBuilder::native(NativeRuleId id) { Expression e; e.kind = ExpressionKind::native_rule; e.kind_id = id.value; return add(std::move(e)); }
+ExprId GrammarBuilder::recover(ExprId operand, RecoveryProfile profile) {
+  if (!profile.error_node_kind ||
+      (profile.mode != RecoveryMode::bytes && profile.mode != RecoveryMode::tokens) ||
+      (profile.mode == RecoveryMode::bytes && !profile.sync_tokens.empty()) ||
+      (profile.mode == RecoveryMode::tokens && !profile.sync_bytes.empty()) ||
+      std::find(profile.sync_tokens.begin(), profile.sync_tokens.end(), 0) != profile.sync_tokens.end() ||
+      (!profile.missing_kind && (!profile.max_skip_bytes ||
+         (profile.mode == RecoveryMode::tokens && !profile.max_skip_tokens))))
+    throw std::invalid_argument("invalid recovery profile");
+  std::sort(profile.sync_bytes.begin(), profile.sync_bytes.end(),
+      [](unsigned char a, unsigned char b) { return a < b; });
+  profile.sync_bytes.erase(std::unique(profile.sync_bytes.begin(), profile.sync_bytes.end()),
+                           profile.sync_bytes.end());
+  std::sort(profile.sync_tokens.begin(), profile.sync_tokens.end());
+  profile.sync_tokens.erase(std::unique(profile.sync_tokens.begin(), profile.sync_tokens.end()),
+                            profile.sync_tokens.end());
+  Expression e; e.kind = ExpressionKind::recovery; e.operands = {operand};
+  e.recovery = std::move(profile); return add(std::move(e));
+}
 ValidationReport GrammarBuilder::validate() const {
   ValidationReport report;
   auto error = [&](std::string code, std::string msg) { report.issues.push_back({Issue::Level::error, std::move(code), std::move(msg)}); };
@@ -154,6 +173,7 @@ ValidationReport GrammarBuilder::validate() const {
       case ExpressionKind::ordered_choice: return std::any_of(e.operands.begin(), e.operands.end(), [&](ExprId id) { return id.value < nullable.size() && nullable[id.value]; });
       case ExpressionKind::node: case ExpressionKind::one_or_more: return child(0);
       case ExpressionKind::bounded_repeat: return e.min_occurs == 0 || child(0);
+      case ExpressionKind::recovery: return e.recovery.missing_kind != 0 || child(0);
       case ExpressionKind::reference: { const auto it = definitions.find(e.reference.id.value); return it != definitions.end() && it->second.value < nullable.size() && nullable[it->second.value]; }
       case ExpressionKind::native_rule: { const auto it = std::find_if(natives_.begin(), natives_.end(), [&](const auto& n) { return n.id.value == e.kind_id; }); return it != natives_.end() && it->may_match_empty; }
       default: return false;
@@ -241,6 +261,13 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
     signature << "E" << static_cast<int>(e.kind) << ':' << e.kind_id << ':' << e.reference.id.value << ':' << e.bytes.size() << ':' << e.bytes << ':';
     for (auto operand : e.operands) signature << operand.value << ',';
     if (e.kind == ExpressionKind::bounded_repeat) signature << "B" << e.min_occurs << ':' << e.max_occurs;
+    if (e.kind == ExpressionKind::recovery) {
+      const auto& p = e.recovery;
+      signature << "V" << static_cast<int>(p.mode) << ':' << p.error_node_kind << ':'
+        << p.max_skip_bytes << ':' << p.max_skip_tokens << ':' << p.missing_kind << ':'
+        << p.sync_bytes.size() << ':' << p.sync_bytes << ':';
+      for (auto k : p.sync_tokens) signature << k << ',';
+    }
     signature << ';';
   }
   std::vector<std::pair<std::string, RuleId>> sorted(entrypoints_.begin(), entrypoints_.end());

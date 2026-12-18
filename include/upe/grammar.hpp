@@ -23,7 +23,17 @@ struct RuleHandle { RuleId id; std::uint64_t owner{}; };
 struct LanguageKey { std::string language, version, profile, revision;
   bool operator==(const LanguageKey&) const = default;
 };
-enum class ExpressionKind { token, literal, sequence, ordered_choice, optional, repeat, one_or_more, and_predicate, not_predicate, reference, eof, cut, node, native_rule, bounded_repeat };
+enum class ExpressionKind { token, literal, sequence, ordered_choice, optional, repeat, one_or_more, and_predicate, not_predicate, reference, eof, cut, node, native_rule, bounded_repeat, recovery };
+// Synchronization leaves the delimiter unconsumed. EOF is always a sync point.
+enum class RecoveryMode { bytes, tokens };
+struct RecoveryProfile {
+  RecoveryMode mode{RecoveryMode::bytes};
+  std::uint32_t error_node_kind{};
+  std::string sync_bytes; // individual byte delimiters, not patterns
+  std::vector<std::uint32_t> sync_tokens; // significant token kinds
+  std::uint64_t max_skip_bytes{4096}, max_skip_tokens{256};
+  std::uint32_t missing_kind{}; // zero = no insertion; otherwise insert one token
+};
 struct Expression {
   ExpressionKind kind{};
   std::vector<ExprId> operands;
@@ -31,6 +41,7 @@ struct Expression {
   RuleHandle reference{};
   std::string bytes;
   std::uint32_t min_occurs{}, max_occurs{};
+  RecoveryProfile recovery{};
 };
 // Native functions are not executed by this API. These are static promises that
 // the Phase 2 dispatcher must enforce at the session boundary.
@@ -101,6 +112,7 @@ public:
   ExprId cut();
   ExprId node(std::uint32_t syntax_kind, ExprId operand);
   ExprId native(NativeRuleId id);
+  ExprId recover(ExprId operand, RecoveryProfile profile);
   ValidationReport validate() const;
   std::shared_ptr<const FrozenGrammar> freeze(const ValidationReport& ignored = {}) const;
 private:

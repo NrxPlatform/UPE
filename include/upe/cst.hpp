@@ -8,15 +8,16 @@
 #include <vector>
 
 namespace upe {
-// P1.2 comparison prototypes. Events are immutable input descriptions, NOT a
-// transactional parser builder. Phase P1.3 will define the rollback protocol.
+// Immutable event descriptions consumed by the transactional builder and green arenas.
 using SyntaxKind = std::uint32_t;
 enum class CstEventType { start_node, leaf, finish_node };
 struct CstEvent {
   CstEventType type{};
   SyntaxKind kind{};        // start_node only
-  std::size_t leaf_index{}; // leaf only, index into input physical elements
+  std::size_t leaf_index{}; // leaf only, index into input elements (including missing)
+  bool error_node{};      // start_node only
   static CstEvent start(SyntaxKind kind) { return {CstEventType::start_node, kind, 0}; }
+  static CstEvent start_error(SyntaxKind kind) { return {CstEventType::start_node, kind, 0, true}; }
   static CstEvent leaf(std::size_t index) { return {CstEventType::leaf, 0, index}; }
   static CstEvent finish() { return {CstEventType::finish_node, 0, 0}; }
 };
@@ -40,8 +41,11 @@ public:
   std::string reconstruct() const;
   ByteOffset width() const noexcept;
   GreenMetrics metrics() const noexcept;
-  // Byte range of a leaf in physical traversal order (not source identity).
+  // Leaves in source traversal order, including zero-width missing elements.
   ByteRange leaf_range(std::size_t ordinal) const;
+  LexicalElement leaf(std::size_t ordinal) const; // retains source
+  std::shared_ptr<const SourceSnapshot> snapshot() const noexcept { return source_; }
+  ByteRange root_range() const noexcept { return {origin_,origin_+width()}; }
 private:
   struct Entry {
     SyntaxKind kind{};
@@ -49,6 +53,7 @@ private:
     ByteOffset width{};
     bool is_leaf{};
     std::vector<std::uint32_t> children;
+    bool error_node{};
   };
   std::shared_ptr<const SourceSnapshot> source_;
   std::vector<LexicalElement> leaves_;
@@ -74,10 +79,11 @@ private:
     const std::size_t leaf_index;
     const ByteOffset width;
     const bool is_leaf;
+    const bool error_node;
     const std::vector<std::shared_ptr<const Node>> children;
     Node(SyntaxKind k, std::size_t i, ByteOffset w, bool leaf,
-         std::vector<std::shared_ptr<const Node>> kids)
-      : kind(k), leaf_index(i), width(w), is_leaf(leaf), children(std::move(kids)) {}
+         std::vector<std::shared_ptr<const Node>> kids, bool error = false)
+      : kind(k), leaf_index(i), width(w), is_leaf(leaf), error_node(error), children(std::move(kids)) {}
   };
   std::shared_ptr<const SourceSnapshot> source_;
   std::vector<LexicalElement> leaves_;

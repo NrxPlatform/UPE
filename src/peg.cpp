@@ -36,6 +36,7 @@ class Interpreter {
     ByteOffset iteration_start{};
     std::optional<FailureCandidate> saved_expectations;
     std::optional<std::pair<std::uint32_t,ByteOffset>> active_ref;
+    bool recovery_enabled{};
   };
   const SourceSlice& source_;
   const FrozenGrammar& graph_;
@@ -46,6 +47,12 @@ class Interpreter {
   std::vector<Frame> frames_;
   std::set<std::pair<std::uint32_t,ByteOffset>> active_refs_;
   std::optional<FailureCandidate> last_failure_;
+  // Outermost dynamic choice newly committed on the current failed path.
+  // It survives rollback so a recovery boundary cannot silently uncut a caller.
+  std::optional<std::size_t> failure_cut_depth_;
+  std::size_t probe_depth_{};
+  bool recover_errors_{};
+
 
   Transaction checkpoint() {
     return {session_.checkpoint(), events_.checkpoint(), leaves_.size()};
@@ -143,10 +150,15 @@ class Interpreter {
           if (!std::holds_alternative<Scannerless>(input_)) unsupported("literal needs byte input");
           break;
         case Kind::reference: visit(definition(e.reference.id)); break;
+        case Kind::recovery:
+          if ((e.recovery.mode == grammar::RecoveryMode::bytes) !=
+              std::holds_alternative<Scannerless>(input_))
+            unsupported("recovery profile incompatible with input adapter");
+          break;
         case Kind::sequence: case Kind::ordered_choice: case Kind::node: case Kind::eof:
         case Kind::optional: case Kind::repeat: case Kind::one_or_more: case Kind::bounded_repeat:
         case Kind::and_predicate: case Kind::not_predicate: case Kind::cut: break;
-        default: unsupported("operator unavailable in S2.2");
+        default: unsupported("operator unavailable in S2.3");
       }
       for (auto id : e.operands) visit(id);
     }
@@ -194,6 +206,7 @@ class Interpreter {
     return token;
   }
   bool miss(std::string expected) {
+    failure_cut_depth_.reset();
     last_failure_ = FailureCandidate{static_cast<std::size_t>(offset()), {expected}};
     session_.record_failure(offset(), std::move(expected));
     return false;
@@ -228,12 +241,104 @@ class Interpreter {
     return true;
   }
 
+  void mark_failed_cut() {
+    const auto depth = session_.choice_depth();
+    if (!failure_cut_depth_ || depth < *failure_cut_depth_) failure_cut_depth_ = depth;
+  }
+
+  void recovery_action() {
+    step();
+    if (!session_.charge_recovery())
+      limit(FailureReason::budget_recovery, "recovery action limit");
+  }
+
+  // Called with the failed operand fully rolled back to boundary entry.
+  // Synchronization never consumes the significant delimiter, and EOF is an
+  // implicit delimiter. Every skip charges physical bytes/elements and work.
+  bool recover_at(const grammar::RecoveryProfile& profile,
+                  const FailureCandidate& failure, bool committed) {
+    recovery_action(); // attempted boundaries count even when no repair is possible
+    const auto begin = offset();
+    const auto ns = graph_.token_namespace();
+    std::uint64_t skipped_tokens = 0;
+    bool opened = false;
+    auto open = [&] {
+      if (!opened) { event(); events_.start_error(profile.error_node_kind); opened = true; }
+    };
+    const bool bytes = profile.mode == grammar::RecoveryMode::bytes;
+    while (offset() != source_.range().end) {
+      step();
+      std::optional<LexedToken> token;
+      ByteOffset width = 1;
+      if (bytes) {
+        const char c = source_.source().bytes()[offset()];
+        if (profile.sync_bytes.find(c) != std::string::npos) break;
+      } else {
+        token = peek();
+        if (!token) invariant("missing physical recovery token");
+        if (token->element.type() == ElementClass::token &&
+            std::binary_search(profile.sync_tokens.begin(), profile.sync_tokens.end(),
+                               token->element.kind().kind)) break;
+        const auto r = token->element.range();
+        width = r.end - r.begin;
+        if (skipped_tokens >= profile.max_skip_tokens)
+          limit(FailureReason::budget_recovery, "recovery token skip limit");
+      }
+      if (width > profile.max_skip_bytes - (offset() - begin))
+        limit(FailureReason::budget_recovery, "recovery byte skip limit");
+      recovery_action();
+      open();
+      if (bytes) {
+        append({source_.snapshot(), {offset(), offset()+1},
+                {ns.language, ns.revision, std::get<Scannerless>(input_).literal_kind},
+                ElementClass::error});
+      } else {
+        // Keep trivia provenance; other skipped physical elements are errors
+        // with their original lexical identity and exact source span.
+        if (token->element.type() != ElementClass::trivia)
+          token->element = LexicalElement(source_.snapshot(), token->element.range(),
+                                             token->element.kind(), ElementClass::error);
+        consume(std::move(*token));
+        ++skipped_tokens;
+      }
+    }
+    const auto end = offset();
+    if (profile.missing_kind) {
+      recovery_action();
+      if (!session_.charge_insertion())
+        limit(FailureReason::budget_recovery, "synthetic insertion limit");
+      open();
+      append({source_.snapshot(), {end,end}, {ns.language,ns.revision,profile.missing_kind},
+              ElementClass::missing});
+    }
+    if (!opened) return false; // sync at entry with no insertion: no progress
+    event(); events_.finish();
+    if (session_.budget().diagnostics >= session_.budget().limits.max_diagnostics)
+      limit(FailureReason::budget_diagnostics, "diagnostic limit during recovery");
+    std::string message = committed ? "recovered committed failure: expected " : "recovered: expected ";
+    message += failure.expected.front();
+    for (std::size_t i=1; i<failure.expected.size(); ++i) message += " or " + failure.expected[i];
+    DiagnosticBag checked;
+    checked.add({"PEG-003", Severity::error, {source_.snapshot(), {begin,end}}, message, {},
+                 RecoveryInfo{failure.byte_offset, {begin,end}, profile.missing_kind,
+                              failure.expected, committed}});
+    // Keep recovery diagnostics speculative until the owning document commits.
+    // A failed alternative can erase the record, never its budget charge.
+    session_.diagnose(checked.entries().front());
+    return true;
+  }
+
+  void merge_expectations(std::optional<FailureCandidate> local) {
+    if (local) for (auto& expected : local->expected)
+      session_.record_failure(local->byte_offset, std::move(expected));
+  }
+
   void enter(ExprId id) {
     step();
     if (session_.budget().depth >= session_.budget().limits.max_depth)
       limit(FailureReason::budget_depth, "PEG frame limit");
     Frame frame{id, checkpoint(), session_.current_choice_cut_count(),
-                0, 0, offset(), {}, {}};
+                0, 0, offset(), {}, {}, false};
     frames_.push_back(std::move(frame));
     if (!session_.enter_rule()) invariant("inconsistent evaluator depth");
   }
@@ -264,7 +369,10 @@ class Interpreter {
           if (!frame.next) session_.begin_choice();
           else if (match != Match::no || session_.current_choice_committed() ||
                    frame.next == e.operands.size()) {
-            if (match == Match::no && session_.current_choice_committed()) match = Match::committed;
+            if (match == Match::no && session_.current_choice_committed()) {
+              mark_failed_cut();
+              match = Match::committed;
+            }
             session_.end_choice();
             break;
           }
@@ -323,10 +431,41 @@ class Interpreter {
           enter(e.operands.at(0));
           continue;
         }
+        case Kind::recovery: {
+          if (!frame.next) {
+            frame.next = 1;
+            frame.recovery_enabled = recover_errors_ && probe_depth_ == 0;
+            if (frame.recovery_enabled) frame.saved_expectations = session_.take_expectations();
+            enter(e.operands.at(0));
+            continue;
+          }
+          if (!frame.recovery_enabled) break;
+          auto local = session_.take_expectations();
+          session_.restore_expectations(std::move(frame.saved_expectations));
+          if (match == Match::yes) {
+            merge_expectations(std::move(local));
+            break;
+          }
+          const bool committed = match == Match::committed;
+          auto failure = committed ? last_failure_ : local;
+          if (!failure) invariant("missing recovery failure details");
+          if (recover_at(e.recovery, *failure, committed)) {
+            // If a cut escaped the failed operand's scope, preserve its
+            // commitment on the still-active caller choice after repair.
+            if (committed && failure_cut_depth_ &&
+                *failure_cut_depth_ == session_.choice_depth())
+              session_.commit_choice();
+            failure_cut_depth_.reset();
+            last_failure_.reset();
+            match = Match::yes;
+          } else merge_expectations(std::move(local));
+          break;
+        }
         case Kind::and_predicate: case Kind::not_predicate: {
           if (!frame.next) {
             frame.next = 1;
             frame.saved_expectations = session_.take_expectations();
+            ++probe_depth_;
             enter(e.operands.at(0));
             continue;
           }
@@ -336,6 +475,8 @@ class Interpreter {
           auto saved = std::move(frame.saved_expectations);
           const bool positive = e.kind == Kind::and_predicate;
           leave(false);
+          --probe_depth_;
+          failure_cut_depth_.reset();
           session_.restore_expectations(std::move(saved));
           last_failure_.reset();
           if (!accepted) miss(positive ? "positive lookahead" : "negative lookahead");
@@ -354,17 +495,19 @@ class Interpreter {
       }
       // A cut newly reached within a failing attempt must survive rollback,
       // even if its enclosing choice had already reached an earlier cut.
-      if (match == Match::no && session_.choice_depth() == frame.mark.session.choice_depth &&
-          session_.current_choice_cut_count() != frame.entry_cut_count)
+      if (match != Match::yes && session_.choice_depth() == frame.mark.session.choice_depth &&
+          session_.current_choice_cut_count() != frame.entry_cut_count) {
+        mark_failed_cut();
         match = Match::committed;
+      }
       leave(match == Match::yes);
     }
     return match;
   }
 
 public:
-  Interpreter(const SourceSlice& source, const FrozenGrammar& graph, Input input, BudgetLimits limits)
-      : source_(source), graph_(graph), input_(input), session_(limits) {
+  Interpreter(const SourceSlice& source, const FrozenGrammar& graph, Input input, BudgetLimits limits, bool recover_errors)
+      : source_(source), graph_(graph), input_(std::move(input)), session_(limits), recover_errors_(recover_errors) {
     position(source.range().begin);
   }
 
@@ -404,9 +547,14 @@ public:
         events_.finish();
         commit(*document);
         document.reset();
-        result.tree = std::make_shared<const FlatGreenTree>(events_.build_slice(source_, leaves_));
+        auto tree = std::make_shared<const FlatGreenTree>(events_.build_slice(source_, leaves_));
+        auto diagnostics = session_.diagnostics();
+        auto outcome = make_outcome(diagnostics.empty() ? Status::success : Status::recovered,
+                                    session_.cursor(), true);
+        result.tree = std::move(tree);
+        result.diagnostics = std::move(diagnostics);
         result.consumed = source_.range();
-        result.outcome = make_outcome(Status::success, session_.cursor(), true);
+        result.outcome = std::move(outcome);
       }
     } catch (const Stop& stop) {
       while (!frames_.empty()) leave(false);
@@ -444,7 +592,7 @@ ParseResult parse_full(SourceSlice source, std::shared_ptr<const FrozenGrammar> 
     return result;
   }
   try {
-    Interpreter(result.input, *result.grammar, input, options.limits).run(result, options);
+    Interpreter(result.input, *result.grammar, std::move(input), options.limits, options.recover_errors).run(result, options);
   } catch (const std::exception& error) {
     result.outcome = make_outcome(Status::internal_error, 0, false,
         FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(start), error.what()});
