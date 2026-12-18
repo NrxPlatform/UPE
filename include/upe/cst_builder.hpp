@@ -25,6 +25,7 @@ public:
   const std::vector<CstEvent>& events() const noexcept { return events_; }
   bool complete() const noexcept { return completed_ && depth_ == 0; }
   std::size_t depth() const noexcept { return depth_; }
+  FlatGreenTree build_slice(const SourceSlice& slice, std::span<const LexicalElement> leaves) const;
   FlatGreenTree build(std::shared_ptr<const SourceSnapshot> source,
                       std::span<const LexicalElement> leaves) const;
 private:

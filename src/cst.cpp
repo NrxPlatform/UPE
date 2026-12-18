@@ -10,13 +10,13 @@ struct Validated {
   std::vector<std::size_t> traversal;
   std::size_t nodes{}, edges{};
 };
-Validated validate(const SourceSnapshot& source, std::span<const LexicalElement> leaves,
+Validated validate(const SourceSnapshot& source, ByteRange bounds, std::span<const LexicalElement> leaves,
                    std::span<const CstEvent> events) {
   if(events.empty()) throw std::invalid_argument("empty CST events");
   std::vector<std::size_t> stack;
   std::vector<bool> used(leaves.size());
   Validated out;
-  ByteOffset cursor=0;
+  ByteOffset cursor=bounds.begin;
   bool complete=false;
   for (const auto& e : events) {
     if (complete) throw std::invalid_argument("events after root");
@@ -33,7 +33,7 @@ Validated validate(const SourceSnapshot& source, std::span<const LexicalElement>
         const auto& leaf=leaves[e.leaf_index];
         if(leaf.snapshot().get()!=&source) throw std::invalid_argument("mixed snapshots");
         const auto r=leaf.range();
-        if(r.begin!=cursor || r.end>source.size() ||
+        if(r.begin!=cursor || r.end>bounds.end ||
            (leaf.synthetic() ? r.end!=r.begin : r.end<=r.begin))
           throw std::invalid_argument("noncontiguous physical source");
         used[e.leaf_index]=true;
@@ -50,7 +50,7 @@ Validated validate(const SourceSnapshot& source, std::span<const LexicalElement>
       default: throw std::invalid_argument("unknown CST event");
     }
   }
-  if(!complete || cursor!=source.size() || out.traversal.size()!=leaves.size())
+  if(!complete || cursor!=bounds.end || out.traversal.size()!=leaves.size())
     throw std::invalid_argument("incomplete CST source coverage");
   return out;
 }
@@ -69,9 +69,14 @@ ByteRange range_from(const std::vector<LexicalElement>& leaves,
 FlatGreenTree FlatGreenTree::build(std::shared_ptr<const SourceSnapshot> source,
     std::span<const LexicalElement> leaves, std::span<const CstEvent> events) {
   if(!source) throw std::invalid_argument("null CST source");
-  const auto v=validate(*source,leaves,events);
+  return build_slice(SourceSlice(source, {0,source->size()}), leaves, events);
+}
+FlatGreenTree FlatGreenTree::build_slice(const SourceSlice& slice,
+    std::span<const LexicalElement> leaves, std::span<const CstEvent> events) {
+  const auto v=validate(slice.source(), slice.range(), leaves, events);
   FlatGreenTree t;
-  t.source_=std::move(source);
+  t.source_=slice.snapshot();
+  t.origin_=slice.range().begin;
   t.leaves_.assign(leaves.begin(), leaves.end());
   t.traversal_=v.traversal;
   std::vector<std::uint32_t> stack;
@@ -99,7 +104,7 @@ FlatGreenTree FlatGreenTree::build(std::shared_ptr<const SourceSnapshot> source,
       t.entries_[idx].width=width;
     }
   }
-  if(t.entries_[t.root_].width!=t.source_->size())
+  if(t.entries_[t.root_].width!=slice.range().end-slice.range().begin)
     throw std::invalid_argument("root width mismatch");
   return t;
 }
@@ -133,7 +138,7 @@ GreenMetrics FlatGreenTree::metrics() const noexcept {
 SharedGreenTree SharedGreenTree::build(std::shared_ptr<const SourceSnapshot> source,
     std::span<const LexicalElement> leaves, std::span<const CstEvent> events) {
   if(!source) throw std::invalid_argument("null CST source");
-  const auto v=validate(*source,leaves,events);
+  const auto v=validate(*source,{0,source->size()},leaves,events);
   SharedGreenTree t;
   t.source_=std::move(source);
   t.leaves_.assign(leaves.begin(), leaves.end());

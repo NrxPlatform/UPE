@@ -1,5 +1,6 @@
 #include "upe/grammar.hpp"
 #include <algorithm>
+#include <utility>
 #include <atomic>
 #include <functional>
 #include <iomanip>
@@ -26,6 +27,29 @@ bool ValidationReport::contains(std::string_view code) const noexcept {
   return std::any_of(issues.begin(), issues.end(), [&](const auto& issue) { return issue.code == code; });
 }
 GrammarBuilder::GrammarBuilder(LanguageKey key) : language_(std::move(key)), owner_(next_builder.fetch_add(1)) {}
+GrammarBuilder::GrammarBuilder(GrammarBuilder&& other) : GrammarBuilder(LanguageKey{}) {
+  *this = std::move(other);
+}
+GrammarBuilder& GrammarBuilder::operator=(GrammarBuilder&& other) {
+  if (this == &other) return *this;
+  language_ = std::exchange(other.language_, LanguageKey{});
+  tokens_ = std::exchange(other.tokens_, TokenNamespace{});
+  owner_ = std::exchange(other.owner_, next_builder.fetch_add(1));
+  expressions_ = std::exchange(other.expressions_, {});
+  rules_ = std::exchange(other.rules_, {});
+  natives_ = std::exchange(other.natives_, {});
+  entrypoints_ = std::exchange(other.entrypoints_, {});
+  return *this;
+}
+void GrammarBuilder::set_token_namespace(TokenNamespace tokens) {
+  if (!tokens.language || !tokens.revision || tokens_.language)
+    throw std::invalid_argument("missing or duplicate token namespace");
+  tokens_ = tokens;
+}
+void GrammarBuilder::own(ExprId expression) const {
+  if (expression.owner_ != owner_) throw std::invalid_argument("GRAM-03: foreign expression");
+  if (expression.value >= expressions_.size()) throw std::out_of_range("unknown expression");
+}
 void GrammarBuilder::own(RuleHandle rule) const {
   if (rule.owner != owner_) throw std::invalid_argument("rule handle belongs to another builder");
 }
@@ -37,7 +61,7 @@ RuleHandle GrammarBuilder::declare_rule(std::string name, RuleId id) {
 }
 void GrammarBuilder::define(RuleHandle handle, ExprId expression) {
   own(handle);
-  if (expression.value >= expressions_.size()) throw std::out_of_range("unknown expression");
+  own(expression);
   for (auto& rule : rules_) if (rule.id.value == handle.id.value) {
     if (rule.defined) throw std::invalid_argument("rule defined twice");
     rule.defined = true; rule.definition = expression; return;
@@ -57,8 +81,9 @@ void GrammarBuilder::set_entrypoint(std::string name, RuleHandle handle) {
   if (it == rules_.end() || !entrypoints_.emplace(std::move(name), handle.id).second) throw std::invalid_argument("invalid or duplicate entrypoint");
 }
 ExprId GrammarBuilder::add(Expression expr) {
+  for (const auto operand : expr.operands) own(operand);
   if (expressions_.size() >= UINT32_MAX) throw std::length_error("expression id exhausted");
-  ExprId id{static_cast<std::uint32_t>(expressions_.size())}; expressions_.push_back(std::move(expr)); return id;
+  ExprId id{static_cast<std::uint32_t>(expressions_.size()), owner_}; expressions_.push_back(std::move(expr)); return id;
 }
 ExprId GrammarBuilder::token(std::uint32_t kind) { Expression e; e.kind = ExpressionKind::token; e.kind_id = kind; return add(std::move(e)); }
 ExprId GrammarBuilder::literal(std::string bytes) { Expression e; e.kind = ExpressionKind::literal; e.bytes = std::move(bytes); return add(std::move(e)); }
@@ -168,12 +193,24 @@ ValidationReport GrammarBuilder::validate() const {
     if (e.kind == ExpressionKind::reference) { const auto it = definitions.find(e.reference.id.value); if (it != definitions.end()) cuts(it->second, in_choice, visited); }
   };
   for (const auto& entry : entrypoints_) { const auto it = definitions.find(entry.second.value); if (it != definitions.end()) { std::set<std::uint64_t> visited; cuts(it->second, false, visited); } }
+  // Reachability includes calls after consuming prefixes, unlike left recursion.
   std::set<std::uint32_t> reached;
-  std::function<void(std::uint32_t)> visit = [&](std::uint32_t id) {
-    if (!reached.insert(id).second) return;
-    for (auto target : edges[id]) if (definitions.contains(target)) visit(target);
+  std::vector<bool> seen(expressions_.size());
+  std::vector<ExprId> pending;
+  auto enqueue = [&](RuleId rule) {
+    if (reached.insert(rule.value).second && definitions.contains(rule.value))
+      pending.push_back(definitions.at(rule.value));
   };
-  for (const auto& e : entrypoints_) visit(e.second.value);
+  for (const auto& entry : entrypoints_) enqueue(entry.second);
+  while (!pending.empty()) {
+    const auto id = pending.back().value;
+    pending.pop_back();
+    if (id >= seen.size() || seen[id]) continue;
+    seen[id] = true;
+    const auto& expr = expressions_[id];
+    if (expr.kind == ExpressionKind::reference) enqueue(expr.reference.id);
+    pending.insert(pending.end(), expr.operands.begin(), expr.operands.end());
+  }
   for (const auto& rule : rules_) if (!reached.contains(rule.id.value)) warning("GRAM-10", "unreachable rule: " + rule.name);
   return report;
 }
@@ -181,11 +218,13 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
   const auto report = validate();
   if (!report.valid()) throw std::logic_error("cannot freeze invalid grammar");
   auto frozen = std::make_shared<FrozenGrammar>();
+  frozen->tokens_ = tokens_;
   frozen->language_ = language_; frozen->expressions_ = expressions_;
   frozen->entrypoints_ = entrypoints_; frozen->native_rules_ = natives_;
   for (const auto& rule : rules_) frozen->rule_definitions_.emplace(rule.id.value, rule.definition);
   std::ostringstream signature;
   signature << language_.language << '\0' << language_.version << '\0' << language_.profile << '\0' << language_.revision << '\0';
+  if (tokens_.language) signature << "T" << tokens_.language << ':' << tokens_.revision << ';';
   for (const auto& r : rules_) signature << "R" << r.id.value << ':' << r.name << ':' << r.definition.value << ';';
   for (const auto& n : natives_) signature << "H" << n.id.value << ':' << n.stable_name << ':' << n.may_match_empty << ':' << n.consumes_input_contract
     << ':' << static_cast<int>(n.side_effects) << ':' << static_cast<int>(n.context)

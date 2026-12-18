@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 namespace upe::parse {
-enum class Status { success, recovered, no_match, committed_failure, limit_exceeded, cancelled, internal_error };
+enum class Status { success, recovered, no_match, committed_failure, limit_exceeded, cancelled, internal_error, unsupported_configuration };
 enum class FailureReason { none, unexpected_input, committed_choice, budget_steps, budget_events, budget_diagnostics, budget_depth, cancelled, unsupported_configuration, internal_error };
 struct FailureDetail {
   FailureReason reason{FailureReason::none};
@@ -52,7 +52,7 @@ struct Checkpoint {
   LexerState lexer_state;
 };
 struct ChoiceFrame { bool cut{}; };
-// Cursor and contextual state are deliberately local to a session; no executor is supplied yet.
+// Cursor and contextual state are deliberately local to a session; the PEG executor uses a separate structured event sink.
 class SessionContracts final {
 public:
   explicit SessionContracts(BudgetLimits limits = {});
@@ -81,6 +81,7 @@ public:
   const std::vector<upe::Diagnostic>& diagnostics() const noexcept { return diagnostics_; }
   const BudgetState& budget() const noexcept { return budget_; }
   bool step();
+  bool charge_event() { return budget_.charge_event(); }
   bool enter_rule();
   void exit_rule();
 private:

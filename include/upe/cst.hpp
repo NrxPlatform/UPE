@@ -34,6 +34,9 @@ public:
   static FlatGreenTree build(std::shared_ptr<const SourceSnapshot> source,
                              std::span<const LexicalElement> leaves,
                              std::span<const CstEvent> events);
+  static FlatGreenTree build_slice(const SourceSlice& slice,
+                                   std::span<const LexicalElement> leaves,
+                                   std::span<const CstEvent> events);
   std::string reconstruct() const;
   ByteOffset width() const noexcept;
   GreenMetrics metrics() const noexcept;
@@ -51,6 +54,7 @@ private:
   std::vector<LexicalElement> leaves_;
   std::vector<Entry> entries_;
   std::uint32_t root_{};
+  ByteOffset origin_{};
   std::vector<std::size_t> traversal_; // indices into leaves_, in source order
 };
 

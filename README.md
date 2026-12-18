@@ -2,13 +2,13 @@
 
 A native C++ project to build an independently implemented, multi-language syntax parsing engine. The long-term goal is **complete, lossless syntax parsing** for explicitly versioned languages, with a shared parsing runtime and language-specific frontends. Semantic analysis is a separate layer.
 
-> **Status: early Phase 1 starter.** The current code is a source-management prototype, **not yet a working language parser**. It implements immutable source snapshots, byte-oriented ranges and slices, line mapping, and three focused tests. PEG execution, grammars, tokens, diagnostics, CSTs, and language frontends are not implemented yet.
+> **Phase 2, S2.1.** The owned PEG interpreter runs synthetic grammars over byte slices or eager token streams. Successful matches return a lossless flat CST. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
 
 ## Architecture direction
 
 - C++20 implementation and C++-authored grammar specifications.
 - An owned PEG-based runtime, with specialized native parsing algorithms where required.
-- A lossless concrete syntax tree (CST) and language-specific typed AST views.
+- A lossless concrete syntax tree (CST) and optional language-specific typed AST views.
 - Separate syntax parsing and semantic analysis.
 - One pinned language version per frontend initially; external parsers may be used for development-time conformance comparisons, not as production parser dependencies.
 - Incremental parsing is a future optimization, not a current feature.
@@ -21,61 +21,63 @@ The planned language coverage includes Python, C, C++, JavaScript, TypeScript, J
 - CMake 3.20 or newer.
 - CTest (included with CMake).
 
-No third-party parser runtime is required by the current starter.
+The runtime has no third-party parser dependency. Use Bash for the optional test runner.
+
+## Try the PEG runtime
+
+Link your C++20 target to `upe_peg_runtime` (alias `parser_runtime`). This complete example matches the second alternative after the first consumes a common prefix and fails.
+
+```cpp
+#include "upe/peg.hpp"
+#include <iostream>
+
+int main() {
+  const upe::grammar::LanguageKey key{"example", "1", "document", "r1"};
+  upe::grammar::GrammarBuilder g(key);
+  g.set_token_namespace({10, 1});
+  auto root = g.declare_rule("document", {1});
+  auto a = g.literal("a");
+  auto ab = g.seq({a, g.literal("b")});
+  auto ac = g.seq({a, g.literal("c")});
+  g.define(root, g.choice({ab, ac}));
+  g.set_entrypoint("main", root);
+
+  auto source = upe::SourceSnapshot::create("ac", "sample", 1);
+  auto result = upe::parse::parse_full(
+      upe::SourceSlice(source, {0, source->size()}), g.freeze(),
+      upe::parse::Scannerless{1}, {key, "main", 100, {}});
+  if (result.outcome.status != upe::parse::Status::success) return 1;
+  std::cout << result.tree->reconstruct() << '\n';
+}
+```
+
+- Pass the exact frozen language key, entrypoint and a nonzero root syntax kind. Bind a nonzero numeric token language and revision before freeze. This mapping also qualifies the literal kind in byte mode.
+- Use `Scannerless{literal_kind}` for exact byte literals or `TokenInput{elements}` for eager tokens. The borrowed elements must cover the selected slice contiguously on the identical snapshot. Trivia is preserved and skipped during recognition. Error elements cannot match regular tokens. Synthetic inputs are rejected.
+- Every successful parse consumes the selected slice completely, even without an explicit EOF expression. The result owns the snapshot and grammar. Byte spans are absolute. The token cursor counts physical elements including trivia and stays zero in byte mode.
+- The runtime supports sequence, ordered choice, references, EOF, node wrappers and mode-appropriate terminals. Unsupported reachable operators or input configurations return `unsupported_configuration`. Syntax mismatches return `no_match` with a diagnostic. Only success publishes a tree in S2.1.
+- Use builder-returned expression handles. The builder is movable and noncopyable. Handles follow a move. Recompile C++ consumers after applying this stage.
 
 ## Build and test
 
-From the repository root:
+```sh
+bash scripts/test.sh --filter '^peg\.choice$'
+bash scripts/test.sh --filter '^(grammar\.ownership|peg\..*|contract\.smoke)$'
+bash scripts/test.sh
+bash scripts/test.sh --release
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 bash scripts/test.sh --asan
+```
+
+For direct CMake use, build the desired executable before invoking CTest. Each focused test builds independently.
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-
-# Build only one focused test and its required library dependencies.
-cmake --build build --target test_source_snapshot -j 2
-
-# Run only the selected test.
-ctest --test-dir build -R '^source\.snapshot$' --output-on-failure
+cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build/debug --target test_peg_choice -j 2
+ctest --test-dir build/debug -R '^peg\.choice$' --output-on-failure
+cmake --build build/debug --target upe_tests -j 2
+ctest --test-dir build/debug --output-on-failure
 ```
 
-Other independently buildable targets:
-
-| CMake target | CTest name | Focus |
-| --- | --- | --- |
-| `test_source_snapshot` | `source.snapshot` | Immutable source snapshots |
-| `test_source_slice` | `source.slice` | Bounded byte slices |
-| `test_source_lines` | `source.lines` | Byte-oriented line mapping |
-
-For example:
-
-```sh
-cmake --build build --target test_source_slice -j 2
-ctest --test-dir build -R '^source\.slice$' --output-on-failure
-```
-
-**CTest runs tests; it does not compile them.** Build a selected target before running it. Focused test executables are excluded from the default build, so compiling one test does not compile unrelated test executables or language frontends. Shared library dependencies are still built when required.
-
-To build and run all three current tests explicitly:
-
-```sh
-cmake --build build --target test_source_snapshot test_source_slice test_source_lines -j 2
-ctest --test-dir build --output-on-failure
-```
-
-## Repository layout
-
-```text
-include/upe/           Public C++ headers
-src/                   Current source-management implementation
-tests/                 Independently compiled focused tests
-docs/phase1-checklist.md  Current Phase 1 progress and remaining work
-CMakeLists.txt         Build and test target definitions
-```
-
-The full architecture, implementation plan, acceptance policy, language matrix, grammar API, and syntax-tree contracts are maintained as separate project documentation. Add those documents under `docs/` when publishing them alongside this starter.
-
-## Development approach
-
-Implement a small contract, add focused positive and negative tests, build its target independently, and only then advance to the next component. Keep the core runtime independent of language frontends and repository/database integration. See `docs/phase1-checklist.md` for the current milestone.
+The consolidated architecture lives in the separate project archive `parser_docs.zip`. Repository checklists and audits track implementation evidence.
 
 ## Contributing and license
 

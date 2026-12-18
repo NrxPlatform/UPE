@@ -23,7 +23,7 @@ Usage: ./scripts/test.sh [--release | --asan] [--filter PATTERN] [--clean | --re
 Examples:
   ./scripts/test.sh
   ./scripts/test.sh --filter token
-  ./scripts/test.sh --release --jobs 
+  ./scripts/test.sh --release --jobs 4
   ./scripts/test.sh --clean
   ./scripts/test.sh --release --clean
   ./scripts/test.sh --asan --clean
@@ -99,6 +99,7 @@ else
   targets=()
   for name in "${names[@]}"; do
     target="test_${name//./_}"
+    if [[ "$name" == contract.smoke ]]; then target=upe_contract_smoke; fi
     targets+=("$target")
   done
   cmake --build "$BUILD_DIR" --target "${targets[@]}" --parallel "$JOBS"

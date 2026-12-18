@@ -17,8 +17,11 @@ BuilderCheckpoint CstEventBuilder::checkpoint() {
 }
 void CstEventBuilder::rollback(BuilderCheckpoint mark) {
   if (mark.owner != owner_) throw std::invalid_argument("foreign CST checkpoint");
-  auto it = std::find_if(marks_.begin(), marks_.end(),
-      [&](const Mark& m) { return m.serial == mark.serial; });
+  // The interpreter normally restores the most recent frame.
+  auto it = !marks_.empty() && marks_.back().serial == mark.serial
+      ? marks_.end() - 1
+      : std::find_if(marks_.begin(), marks_.end(),
+                     [&](const Mark& m) { return m.serial == mark.serial; });
   if (it == marks_.end()) throw std::invalid_argument("stale CST checkpoint");
   events_.resize(it->event_size);
   depth_ = it->depth;
@@ -46,15 +49,21 @@ void CstEventBuilder::finish() {
 }
 FlatGreenTree CstEventBuilder::build(std::shared_ptr<const SourceSnapshot> source,
     std::span<const LexicalElement> leaves) const {
+  if (!source) throw std::invalid_argument("null CST source");
+  return build_slice(SourceSlice(source, {0, source->size()}), leaves);
+}
+FlatGreenTree CstEventBuilder::build_slice(const SourceSlice& slice,
+    std::span<const LexicalElement> leaves) const {
   if (!complete() || !marks_.empty())
     throw std::logic_error("CST builder has incomplete tree or open checkpoints");
-  return FlatGreenTree::build(std::move(source), leaves, events_);
+  return FlatGreenTree::build_slice(slice, leaves, events_);
 }
 
 RedNode::RedNode(std::shared_ptr<const FlatGreenTree> tree)
   : tree_(std::move(tree)) {
   if (!tree_) throw std::invalid_argument("null red tree");
   index_ = tree_->root_;
+  offset_ = tree_->origin_;
 }
 RedNode::RedNode(std::shared_ptr<const FlatGreenTree> tree, std::uint32_t index,
                  ByteOffset offset) : tree_(std::move(tree)), index_(index), offset_(offset) {}

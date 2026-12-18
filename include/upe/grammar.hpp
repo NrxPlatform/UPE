@@ -8,10 +8,21 @@
 
 namespace upe::grammar {
 struct RuleId { std::uint32_t value{}; };
-struct ExprId { std::uint32_t value{}; };
+// Construction handles are builder-local. Only the index is semantic after freeze.
+struct ExprId {
+  std::uint32_t value{};
+  ExprId() = default;
+private:
+  friend class GrammarBuilder;
+  ExprId(std::uint32_t index, std::uint64_t owner) : value(index), owner_(owner) {}
+  std::uint64_t owner_{};
+};
+struct TokenNamespace { std::uint32_t language{}, revision{}; };
 struct NativeRuleId { std::uint32_t value{}; };
 struct RuleHandle { RuleId id; std::uint64_t owner{}; };
-struct LanguageKey { std::string language, version, profile, revision; };
+struct LanguageKey { std::string language, version, profile, revision;
+  bool operator==(const LanguageKey&) const = default;
+};
 enum class ExpressionKind { token, literal, sequence, ordered_choice, optional, repeat, one_or_more, and_predicate, not_predicate, reference, eof, cut, node, native_rule };
 struct Expression {
   ExpressionKind kind{};
@@ -44,6 +55,7 @@ struct ValidationReport {
 };
 class FrozenGrammar final {
 public:
+  TokenNamespace token_namespace() const noexcept { return tokens_; }
   const LanguageKey& language() const noexcept { return language_; }
   const std::vector<Expression>& expressions() const noexcept { return expressions_; }
   std::string_view fingerprint() const noexcept { return fingerprint_; }
@@ -53,6 +65,7 @@ public:
 private:
   friend class GrammarBuilder;
   LanguageKey language_;
+  TokenNamespace tokens_{};
   std::vector<Expression> expressions_;
   std::unordered_map<std::string, RuleId> entrypoints_;
   std::unordered_map<std::uint32_t, ExprId> rule_definitions_;
@@ -62,6 +75,12 @@ private:
 class GrammarBuilder final {
 public:
   explicit GrammarBuilder(LanguageKey key);
+  GrammarBuilder(const GrammarBuilder&) = delete;
+  GrammarBuilder& operator=(const GrammarBuilder&) = delete;
+  GrammarBuilder(GrammarBuilder&& other);
+  GrammarBuilder& operator=(GrammarBuilder&& other);
+  // Bind the frontend's numeric token identities to this pinned grammar.
+  void set_token_namespace(TokenNamespace tokens);
   RuleHandle declare_rule(std::string name, RuleId id);
   void define(RuleHandle rule, ExprId expression);
   void register_native(NativeRuleDescriptor descriptor);
@@ -85,8 +104,10 @@ public:
 private:
   struct Rule { RuleId id; std::string name; bool defined{}; ExprId definition{}; };
   ExprId add(Expression expr);
+  void own(ExprId expression) const;
   void own(RuleHandle rule) const;
   LanguageKey language_;
+  TokenNamespace tokens_{};
   std::uint64_t owner_;
   std::vector<Expression> expressions_;
   std::vector<Rule> rules_;

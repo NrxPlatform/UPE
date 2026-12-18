@@ -13,6 +13,9 @@ Outcome make_outcome(Status status, std::uint64_t cursor, bool complete, std::op
     throw std::invalid_argument("unsuccessful result cannot be complete");
   if (status == Status::limit_exceeded && (!failure || (failure->reason != FailureReason::budget_steps && failure->reason != FailureReason::budget_events && failure->reason != FailureReason::budget_diagnostics && failure->reason != FailureReason::budget_depth)))
     throw std::invalid_argument("resource-limit result needs a budget failure");
+  if (status == Status::unsupported_configuration &&
+      (!failure || failure->reason != FailureReason::unsupported_configuration))
+    throw std::invalid_argument("unsupported configuration requires matching metadata");
   if (status == Status::committed_failure && (!failure || failure->reason != FailureReason::committed_choice))
     throw std::invalid_argument("committed failure requires cut metadata");
   return {status, cursor, complete, std::move(failure)};
