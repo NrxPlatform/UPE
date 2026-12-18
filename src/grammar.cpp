@@ -38,6 +38,7 @@ GrammarBuilder& GrammarBuilder::operator=(GrammarBuilder&& other) {
   expressions_ = std::exchange(other.expressions_, {});
   rules_ = std::exchange(other.rules_, {});
   natives_ = std::exchange(other.natives_, {});
+  memo_rules_ = std::exchange(other.memo_rules_, {});
   entrypoints_ = std::exchange(other.entrypoints_, {});
   return *this;
 }
@@ -73,6 +74,20 @@ void GrammarBuilder::register_native(NativeRuleDescriptor descriptor) {
   for (const auto& n : natives_) if (n.id.value == descriptor.id.value || n.stable_name == descriptor.stable_name)
     throw std::invalid_argument("duplicate native descriptor");
   natives_.push_back(std::move(descriptor));
+}
+void GrammarBuilder::register_native(NativeRuleDescriptor descriptor, parse::NativeCallback callback,
+                                     std::shared_ptr<const void> lifetime) {
+  if (!callback || descriptor.callback || descriptor.lifetime)
+    throw std::invalid_argument("invalid or duplicate native callback binding");
+  descriptor.callback = callback;
+  descriptor.lifetime = std::move(lifetime);
+  register_native(std::move(descriptor));
+}
+void GrammarBuilder::enable_memoization(RuleHandle rule) {
+  own(rule);
+  if (std::none_of(rules_.begin(),rules_.end(),[&](const Rule& r){return r.id.value==rule.id.value;}))
+    throw std::invalid_argument("unknown memoization rule");
+  memo_rules_.insert(rule.id.value);
 }
 void GrammarBuilder::set_entrypoint(std::string name, RuleHandle handle) {
   own(handle);
@@ -136,9 +151,16 @@ ValidationReport GrammarBuilder::validate() const {
     if (!rule.defined) error("GRAM-02", "undefined rule: " + rule.name);
     else definitions.emplace(rule.id.value, rule.definition);
   }
-  // A native descriptor is an explicit promise about possible parser state.
-  // This is validation only: the Phase 2 executor must enforce these promises.
+  // Native metadata is validated at freeze and enforced by the bounded runtime context.
   for (const auto& n : natives_) {
+    if ((n.side_effects != NativeSideEffects::none && n.side_effects != NativeSideEffects::transactional &&
+         n.side_effects != NativeSideEffects::external) ||
+        (n.context != NativeContextPolicy::none && n.context != NativeContextPolicy::checkpointed &&
+         n.context != NativeContextPolicy::external) ||
+        (n.input_mode != parse::NativeInputMode::any && n.input_mode != parse::NativeInputMode::bytes &&
+         n.input_mode != parse::NativeInputMode::tokens) ||
+        (n.lifetime && !n.callback) || (n.callback && !n.supports_rollback))
+      error("GRAM-11", "invalid native execution contract: " + n.stable_name);
     if (n.side_effects == NativeSideEffects::external)
       error("GRAM-11", "external native effects cannot be backtracked safely: " + n.stable_name);
     if (!n.cancellation_safe)
@@ -161,6 +183,28 @@ ValidationReport GrammarBuilder::validate() const {
     if (expr.kind == ExpressionKind::literal && expr.bytes.empty()) error("GRAM-07", "empty literal");
     if ((expr.kind == ExpressionKind::ordered_choice || expr.kind == ExpressionKind::sequence) && expr.operands.empty()) error("GRAM-02", "empty sequence or choice");
     if (expr.kind == ExpressionKind::native_rule) for (const auto& n : natives_) if (n.id.value == expr.kind_id && !n.consumes_input_contract) error("GRAM-08", "native rule lacks source contract");
+  }
+  // Opt-in rules must be transitively pure PEG graphs. Native bindings,
+  // recovery, and cuts are deliberately ineligible even behind references.
+  for (auto rule : memo_rules_) {
+    if (!definitions.contains(rule)) { error("GRAM-13","undefined memo rule"); continue; }
+    std::vector<ExprId> work{definitions.at(rule)};
+    std::unordered_set<std::uint32_t> seen;
+    bool safe = true;
+    while (!work.empty()) {
+      const auto id = work.back().value; work.pop_back();
+      if (!seen.insert(id).second) continue;
+      if (id >= expressions_.size()) { safe = false; break; }
+      const auto& e = expressions_[id];
+      if (e.kind == ExpressionKind::native_rule || e.kind == ExpressionKind::cut ||
+          e.kind == ExpressionKind::recovery) { safe = false; break; }
+      if (e.kind == ExpressionKind::reference) {
+        if (!definitions.contains(e.reference.id.value)) { safe = false; break; }
+        work.push_back(definitions.at(e.reference.id.value));
+      }
+      work.insert(work.end(),e.operands.begin(),e.operands.end());
+    }
+    if (!safe) error("GRAM-13","memoization rule reaches cut, recovery, native or unresolved graph: "+std::to_string(rule));
   }
   // Conservative least-fixed-point nullability. Unknown native hooks treated nullable when declared so.
   std::vector<bool> nullable(expressions_.size(), false);
@@ -247,7 +291,7 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
   auto frozen = std::make_shared<FrozenGrammar>();
   frozen->tokens_ = tokens_;
   frozen->language_ = language_; frozen->expressions_ = expressions_;
-  frozen->entrypoints_ = entrypoints_; frozen->native_rules_ = natives_;
+  frozen->entrypoints_ = entrypoints_; frozen->native_rules_ = natives_; frozen->memo_rules_ = memo_rules_;
   for (const auto& rule : rules_) frozen->rule_definitions_.emplace(rule.id.value, rule.definition);
   std::ostringstream signature;
   signature << language_.language << '\0' << language_.version << '\0' << language_.profile << '\0' << language_.revision << '\0';
@@ -257,6 +301,11 @@ std::shared_ptr<const FrozenGrammar> GrammarBuilder::freeze(const ValidationRepo
     << ':' << static_cast<int>(n.side_effects) << ':' << static_cast<int>(n.context)
     << ':' << n.cancellation_safe << ':' << n.supports_rollback << ':'
     << n.memoizable << ':' << n.declared_lookahead_bytes << ';';
+  // Code addresses/lifetime handles are never fingerprinted. A changed hook
+  // implementation requires a new pinned frontend/grammar revision.
+  for (const auto& n : natives_) if (n.callback || n.input_mode != parse::NativeInputMode::any)
+    signature << "N" << n.id.value << ':' << bool(n.callback) << ':' << static_cast<int>(n.input_mode) << ';';
+  for (auto rule : memo_rules_) signature << "M" << rule << ';';
   for (const auto& e : expressions_) {
     signature << "E" << static_cast<int>(e.kind) << ':' << e.kind_id << ':' << e.reference.id.value << ':' << e.bytes.size() << ':' << e.bytes << ':';
     for (auto operand : e.operands) signature << operand.value << ',';

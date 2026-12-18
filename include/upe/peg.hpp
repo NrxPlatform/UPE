@@ -3,6 +3,7 @@
 #include "upe/grammar.hpp"
 #include "upe/parse_contract.hpp"
 #include <variant>
+#include <stop_token>
 
 namespace upe::parse {
 // The eager adapter borrows its elements only for the duration of parse_full().
@@ -25,12 +26,23 @@ struct ContextualInput {
 };
 using Input = std::variant<Scannerless, TokenInput, ContextualInput>;
 
+struct MemoOptions {
+  bool enabled{false};
+  std::size_t max_entries{4096};
+  std::size_t max_bytes{4*1024*1024}; // accounted entry/payload bytes, not RSS
+};
+struct MemoStats {
+  std::uint64_t hits{}, misses{}, stores{}, capacity_skips{}, budget_bypasses{}, context_bypasses{};
+  std::size_t entries{}, bytes{};
+};
 struct ParseOptions {
   grammar::LanguageKey language;
   std::string entrypoint;
   SyntaxKind root_kind{};
   BudgetLimits limits{};
   bool recover_errors{true}; // only explicitly declared recovery boundaries
+  MemoOptions memo{};
+  std::stop_token cancellation{};
 };
 
 struct ParseResult {
@@ -42,6 +54,7 @@ struct ParseResult {
   std::shared_ptr<const FlatGreenTree> tree;
   std::vector<Diagnostic> diagnostics;
   BudgetState budget;
+  MemoStats memo{};
 };
 
 // Requires a pinned language key and a frozen token namespace. The entire slice

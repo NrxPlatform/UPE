@@ -33,9 +33,20 @@ The five implementation stages each ship as a single overlay. S2.6 collects fina
 - [x] Enforce safe progress, profile skip bounds, monotonic recovery/insertion/work/event/diagnostic budgets and explicit resource failure.
 - [x] Expose retained red leaf identity/class, error/missing markers, parent/index, source bytes and range navigation; retain the flat green storage baseline.
 - [x] Add independent focused tests, deterministic malformed-input oracle and synthetic tree dump/reconstruction CLI. Extend CORE-05, CORE-09–11, CORE-14/15.
-- [ ] S2.3 maintainer verification and review on merged revision. Full acceptance remains S2.6.
+- [x] Maintainer authorized continuation to S2.4; no maintainer test logs or exact Git revision supplied. Full acceptance remains S2.6.
+
+## S2.4 — native execution and selective memoization
+
+- [x] Bind immutable native callbacks and optional lifetime pins at freeze; preserve metadata-only declaration compatibility and reject reachable unbound/mismatched execution.
+- [x] Provide restricted byte/token, structural event and checkpointed context capabilities; enforce descriptor modes, lookahead/slice bounds, consuming success, balance and declared additional effects.
+- [x] Use existing transactions for native cursor, node, leaf, context, mode/indent and failure candidates; keep fatal operation errors sticky even if a hook catches an exception.
+- [x] Add cooperative host cancellation and native step polling; distinguish cancellation/resource/internal failures from ordinary no-match and recovery.
+- [x] Freeze explicit memo rule eligibility, transitively reject cut/recovery/native graphs, bypass contextual input and opaque native context.
+- [x] Execute a bounded per-session success/failure cache, rebase live event fragments, restore expectation/causal failure behavior, charge equivalent logical work/events/peak depth and fall back when budget or capacity prevent replay.
+- [x] Verify actual hits, nested/recursive capture, scannerless/eager trivia, predicates, committed failure/recovery, capacity and budget equivalence; exhaust short-input memo-on/off pairs.
+- [x] Local GCC Debug aggregate and independent focused tests completed. Per maintainer request, other build variants are not run in assistant environment.
+- [ ] Maintainer verify merged revision with Debug, Release, ASan+UBSan including supported leak check, Clang and exact SHA/CI. Full acceptance remains S2.6.
 
 ## Remaining stages
-- [ ] S2.4 — trusted native callback binding and enforcement, context dependencies, cancellation, bounded selective memoization and measured hit/replay equivalence. CORE-05, 08, 14, 16.
 - [ ] S2.5 — remaining resource limits, grammar-validation depth, allocation and overflow hardening, concurrency, determinism, properties, fuzz campaigns, core benchmark harness and sanitizer evidence. CORE-12–16.
 - [ ] S2.6 — review CORE-01–16, G1/G3, INCR-01–06 readiness, consumer evidence and limitations on the exact Git revision. Record CI run, reviewer and decision.

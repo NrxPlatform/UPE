@@ -2,7 +2,7 @@
 
 A native C++ project to build an independently implemented, multi-language syntax parsing engine. The long-term goal is **complete, lossless syntax parsing** for explicitly versioned languages, with a shared parsing runtime and language-specific frontends. Semantic analysis is a separate layer.
 
-> **Phase 2, S2.3.** The owned PEG interpreter runs synthetic grammars over byte slices, eager token streams or a trusted contextual lexer. Explicit bounded recovery preserves malformed bytes and missing syntax in a lossless flat CST. Valid and recovered results are distinct. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
+> **Phase 2, S2.4.** The owned PEG interpreter supports transactional native recognition callbacks, cooperative cancellation and opt-in selective memoization for eligible rules, in addition to bounded lossless recovery. Valid and recovered results remain distinct. See the [checklist](docs/phase2-checklist.md) and [local evidence](docs/phase2-acceptance-audit.md) for scope and outstanding gates.
 
 ## Architecture direction
 
@@ -56,7 +56,7 @@ int main() {
 - Every successful parse consumes the selected slice completely, even without an explicit EOF expression. The result owns the snapshot and grammar. Byte spans are absolute. The token cursor counts physical elements including trivia and stays zero in byte mode.
 - The runtime supports sequence, ordered choice, references, EOF, node wrappers, mode-appropriate terminals, optional, zero-or-more, one-or-more, bounded repetition, positive/negative lookahead and cut. Repetition is greedy and never gives back successful iterations. Use `g.repeat(expr, min, max)` for finite inclusive occurrence bounds (including zero); finite nullable bodies are allowed, but unbounded nullable bodies are rejected.
 - A cut commits the nearest dynamically enclosing choice. Committed failures cannot fall through alternatives or be swallowed by optional/repetition. Lookahead always restores speculative state, including cuts and expectation candidates; a negative probe succeeds only on ordinary mismatch. A committed failure inside a probe makes the probe fail ordinarily without exporting the commitment.
-- Use `ContextualInput{next, initial_modes, initial_indents}` for token-oriented grammars that require contextual lexing. The trusted function pointer `next` receives the selected source slice and read-only lexer state, returning a `LexedToken` containing one physical element and its next state. Each element must consume at least one byte within the slice, on the same snapshot and token namespace. Mode and indentation changes commit only on consumption and are restored on rollback. Callbacks must be deterministic, have no external side effects, and may be invoked repeatedly at the same state. Zero-width lexical events, mixed byte/token modes and arbitrary native grammar hooks are not yet supported.
+- Use `ContextualInput{next, initial_modes, initial_indents}` for token-oriented grammars that require contextual lexing. The trusted function pointer `next` receives the selected source slice and read-only lexer state, returning a `LexedToken` containing one physical element and its next state. Each element must consume at least one byte within the slice, on the same snapshot and token namespace. Mode and indentation changes commit only on consumption and are restored on rollback. Callbacks must be deterministic, have no external side effects, and may be invoked repeatedly at the same state. Zero-width lexical events and mixed byte/token modes are not yet supported. Trusted native hooks use the bounded context described below.
 - Unsupported reachable operators or configurations return `unsupported_configuration`. Ordinary syntax mismatches return `no_match` (PEG-001); committed failures return `committed_failure` (PEG-002). Malformed lexer results and exceptions return `internal_error`. Full matches publish a tree; a full repaired match returns `recovered` with error diagnostics (PEG-003), never `success`. Incomplete or resource/internal failures publish no tree.
 - Use builder-returned expression handles. The builder is movable and noncopyable. Handles follow a move. Recompile C++ consumers after applying this stage.
 
@@ -86,7 +86,7 @@ auto assignment = g.seq({
 - A recovered result has `outcome.complete == true`, `outcome.status == Status::recovered`, an immutable tree and PEG-003 diagnostics. The diagnostic recovery metadata records the original failure offset, expected descriptions, skipped absolute range, insertion kind (if any), and committed-failure provenance. Inserted tokens use the frozen numeric namespace; they consume no physical elements or bytes. On incomplete parse failure the entire document rolls back and only the terminal failure is published (no partial tree).
 - Red views expose `leaf()` (retaining lexical value), `is_error()`, `is_missing()`, `bytes()`, `snapshot()`, `parent()`, `child_index()` and `children()`. `kind()` continues to return the structural syntax kind (zero for a leaf); use `leaf().kind()` for qualified lexical identity. The root and each leaf retain absolute ranges. The flat green tree remains parentless.
 
-A small opt-in CLI demonstrates the synthetic grammar for repeated `a=b;` assignments and CRLF/LF separators. It does not advertise support for any roadmap language.
+A small opt-in CLI demonstrates the synthetic grammar for repeated `a=b;` assignments and CRLF/LF separators. It does not advertise support for any roadmap language. In particular, an unrecognized leading BOM or arbitrary prefix outside a declared assignment recovery boundary may produce no tree; binary fidelity is guaranteed when a full clean/recovered tree exists.
 
 ```sh
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
@@ -100,10 +100,74 @@ build/debug/parser_cli dump demo.txt --strict
 
 Dump output includes absolute spans, element classes, qualified token kinds and hexadecimal leaf bytes. Reconstruction writes only original bytes to stdout; statuses and diagnostics go to stderr. The exit code is 0 (clean syntax), 1 (recovered or syntax failure), or 2 (usage, I/O, unsupported, resource, or internal failure). Exit code 1 is expected for the recovered demo above, even when reconstruction is exact.
 
+## Native recognition hooks
+
+A hook is a C++ function registered before freeze. It receives a borrowed, restricted `NativeParseContext` rather than the source snapshot or mutable parser internals. For example, a scannerless decimal recognizer:
+
+```cpp
+upe::parse::NativeResult decimal(upe::parse::NativeParseContext& ctx) {
+  upe::ByteOffset length = 0;
+  while (auto ch = ctx.peek_byte(length)) {
+    if (*ch < '0' || *ch > '9') break;
+    ++length;
+  }
+  if (!length) return {upe::parse::NativeMatch::no_match, "decimal digits"};
+  ctx.start_node(30);
+  ctx.consume_bytes(length, 9); // frontend token kind
+  ctx.finish_node();
+  return {upe::parse::NativeMatch::match};
+}
+```
+
+Inside a grammar builder's construction code:
+
+```cpp
+upe::grammar::NativeRuleDescriptor desc;
+desc.id = {1};
+desc.stable_name = "decimal";
+desc.input_mode = upe::parse::NativeInputMode::bytes;
+g.register_native(desc, &decimal);
+auto integer = g.native({1});
+```
+
+- The binding and optional `shared_ptr<const void>` frontend lifetime pin are retained by the frozen grammar. Metadata-only native declarations still freeze for Phase 1 compatibility, but a reachable unbound native rule is rejected at parse preflight. Callback addresses and pins are not fingerprinted; bump the pinned grammar/frontend revision when changing callback semantics.
+- Every operation charges work and polls cancellation. Byte/token accesses and consumption are checked against the selected slice and the declared input mode. A nonzero `declared_lookahead_bytes` is an enforced maximum physical read/consume extent from hook entry in S2.4; zero means slice and work bounds only. Native token peeks return physical identities, ranges and classes; `peek_token_text()` returns owned spelling and charges work per byte. Token hooks explicitly handle trivia. A lexical error cannot be consumed as clean syntax.
+- Hooks may emit balanced structural nodes and consume source-backed leaves. They cannot close a caller node, insert synthetic leaves, commit a cut, directly publish diagnostics, or bypass the current transaction. Ordinary mismatch rolls back partial effects and contributes a failure candidate. A non-nullable hook returning success without byte progress is an internal error. Hook exceptions, contract violations and sticky fatal budget/cancellation errors cannot become ordinary PEG mismatch even when caught within the callback.
+- Native context reads require `NativeContextPolicy::checkpointed`; additional writes require `NativeSideEffects::transactional`. Context values are append-only; contextual input also supports mode/indent stack access and pushes/pops. These effects roll back through alternatives and predicates. `none` still permits ordinary transactional recognition output (nodes and consumed leaves), but not undeclared extra context effects. Recovery remains an explicit grammar boundary outside the hook.
+- Set `ParseOptions::cancellation` to a host-owned C++20 `std::stop_token` from a `std::stop_source`. Cancellation is polled in the interpreter and before/after callbacks, and can be requested during execution. CPU-only native loops must call `ctx.step()`. Native functions and contextual lexer callbacks are trusted, not sandboxed or forcibly preemptible; never retain the borrowed context or perform irreversible/external mutable effects. Nested PEG invocation from a callback, direct native recovery emission, cross-mode dispatch and dynamic plugin loading are not part of this first capability interface.
+
+## Selective memoization
+
+Memoization is off by default. Opt in to individual declared rules, then enable caching for a parse:
+
+```cpp
+auto atom = g.declare_rule("atom", {2});
+g.define(atom, g.node(40, g.literal("a")));
+g.enable_memoization(atom);
+
+auto ref = g.ref(atom);
+g.define(root, g.seq({g.and_predicate(ref), ref}));
+g.set_entrypoint("main", root);
+auto frozen = g.freeze();
+
+// In the caller:
+options.memo.enabled = true;
+options.memo.max_entries = 4096;
+options.memo.max_bytes = 4 * 1024 * 1024;
+```
+
+The lookahead and consuming reference can share recognition at the same input position. Inspect `result.memo.hits`, `misses`, `stores`, `entries`, `bytes`, `capacity_skips`, `budget_bypasses` and `context_bypasses` after the parse.
+
+- Only opted-in rule references are considered. Freeze rejects a request reaching native, cut or recovery expressions (including transitively through other rules). Native descriptor `memoizable` is still a metadata promise, not a proven replay contract. The runtime bypasses caching for contextual adapters or nonempty opaque session context. The root definition executed directly as the entrypoint is not a memoized reference.
+- Every table is local to one immutable source slice, frozen grammar, entrypoint, input adapter and options. The key adds the rule ID, absolute byte position and physical token cursor. No cross-parse/revision reuse exists; eligible rules cannot read context/modes or emit recovery/cut/native effects.
+- An entry owns success or ordinary failure, local expectations and causal failure changes, end position/cursor, and live CST events/leaves with fragment-relative indices. Replay rebases leaf indices and participates in normal transactions, including probes. Fatal outcomes are not stored.
+- Hits charge the original logical work, event count (including discarded events) and relative peak evaluator depth. If headroom is insufficient, evaluation runs normally to preserve the exact limit outcome/offset. This saves real recognition work while preserving the logical budget contract, not an asymptotic performance guarantee. Logical cancellation timing is cooperative and may differ with actual execution time.
+- The bounded table stops admitting new entries at either entry or accounted-byte capacity. Existing entries remain reusable; capacity misses run the ordinary evaluator. The byte accounting covers entry/key, index allowance, event/leaf values and expectation payloads, not exact allocator RSS. Test equivalence before extending eligibility or adding eviction/cross-revision reuse.
+
 ## Build and test
 
 ```sh
-bash scripts/test.sh --filter '^peg\.recovery\.transactions$'
+bash scripts/test.sh --filter '^peg\.memo\.equivalence$'
 bash scripts/test.sh --filter '^(grammar\.ownership|peg\..*|contract\.smoke)$'
 bash scripts/test.sh
 bash scripts/test.sh --release
@@ -114,8 +178,8 @@ For direct CMake use, build the desired executable before invoking CTest. Each f
 
 ```sh
 cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
-cmake --build build/debug --target test_peg_recovery_transactions -j 2
-ctest --test-dir build/debug -R '^peg\.recovery\.transactions$' --output-on-failure
+cmake --build build/debug --target test_peg_memo_equivalence -j 2
+ctest --test-dir build/debug -R '^peg\.memo\.equivalence$' --output-on-failure
 cmake --build build/debug --target upe_tests -j 2
 ctest --test-dir build/debug --output-on-failure
 ```

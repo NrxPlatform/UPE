@@ -1,5 +1,7 @@
 #pragma once
+#include "upe/native.hpp"
 #include <cstdint>
+#include <set>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -43,8 +45,7 @@ struct Expression {
   std::uint32_t min_occurs{}, max_occurs{};
   RecoveryProfile recovery{};
 };
-// Native functions are not executed by this API. These are static promises that
-// the Phase 2 dispatcher must enforce at the session boundary.
+// Frozen native metadata and an optional executable callback binding.
 enum class NativeSideEffects { none, transactional, external };
 enum class NativeContextPolicy { none, checkpointed, external };
 struct NativeRuleDescriptor {
@@ -57,7 +58,10 @@ struct NativeRuleDescriptor {
   bool cancellation_safe{true};
   bool supports_rollback{true};
   bool memoizable{false};
-  std::uint32_t declared_lookahead_bytes{}; // 0 = unknown, not an enforced bound
+  std::uint32_t declared_lookahead_bytes{}; // from entry; zero = slice/work bounds only
+  parse::NativeInputMode input_mode{parse::NativeInputMode::any};
+  parse::NativeCallback callback{};
+  std::shared_ptr<const void> lifetime{}; // optional frontend/code lifetime pin
 };
 struct Issue { enum class Level { warning, error }; Level level; std::string code, message; };
 struct ValidationReport {
@@ -74,6 +78,7 @@ public:
   const std::unordered_map<std::string, RuleId>& entrypoints() const noexcept { return entrypoints_; }
   const std::unordered_map<std::uint32_t, ExprId>& rule_definitions() const noexcept { return rule_definitions_; }
   const std::vector<NativeRuleDescriptor>& native_rules() const noexcept { return native_rules_; }
+  bool memoization_eligible(RuleId rule) const noexcept { return memo_rules_.contains(rule.value); }
 private:
   friend class GrammarBuilder;
   LanguageKey language_;
@@ -82,6 +87,7 @@ private:
   std::unordered_map<std::string, RuleId> entrypoints_;
   std::unordered_map<std::uint32_t, ExprId> rule_definitions_;
   std::vector<NativeRuleDescriptor> native_rules_;
+  std::set<std::uint32_t> memo_rules_;
   std::string fingerprint_;
 };
 class GrammarBuilder final {
@@ -96,6 +102,9 @@ public:
   RuleHandle declare_rule(std::string name, RuleId id);
   void define(RuleHandle rule, ExprId expression);
   void register_native(NativeRuleDescriptor descriptor);
+  void register_native(NativeRuleDescriptor descriptor, parse::NativeCallback callback,
+                       std::shared_ptr<const void> lifetime = {});
+  void enable_memoization(RuleHandle rule);
   void set_entrypoint(std::string name, RuleHandle rule);
   ExprId token(std::uint32_t kind);
   ExprId literal(std::string bytes);
@@ -126,6 +135,7 @@ private:
   std::vector<Expression> expressions_;
   std::vector<Rule> rules_;
   std::vector<NativeRuleDescriptor> natives_;
+  std::set<std::uint32_t> memo_rules_;
   std::unordered_map<std::string, RuleId> entrypoints_;
 };
 } // namespace upe::grammar

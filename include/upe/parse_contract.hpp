@@ -45,6 +45,8 @@ struct BudgetState {
   bool charge_diagnostic();
   bool charge_recovery();
   bool charge_insertion();
+  // Replay equivalent logical work atomically if all budgets permit it.
+  bool replay(std::uint64_t steps, std::uint64_t events, std::uint64_t extra_depth);
   bool enter_rule();
   void exit_rule();
 };
@@ -97,6 +99,9 @@ public:
   bool charge_event() { return budget_.charge_event(); }
   bool charge_recovery() { return budget_.charge_recovery(); }
   bool charge_insertion() { return budget_.charge_insertion(); }
+  bool replay(std::uint64_t steps, std::uint64_t events, std::uint64_t extra_depth) {
+    return budget_.replay(steps,events,extra_depth);
+  }
   bool enter_rule();
   void exit_rule();
 private:

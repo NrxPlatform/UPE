@@ -3,6 +3,10 @@
 #include <unordered_set>
 #include <set>
 #include <utility>
+#include <exception>
+#include <new>
+#include <map>
+#include <tuple>
 
 namespace upe::parse {
 namespace {
@@ -27,6 +31,27 @@ class Interpreter {
     BuilderCheckpoint events;
     std::size_t leaf_count;
   };
+  // Other key components (source and bounded slice, grammar fingerprint,
+  // entrypoint/options, adapter and token vector) are fixed by this session.
+  // No context-dependent graphs or contextual lexers can reach this cache.
+  using MemoKey = std::tuple<std::uint32_t,ByteOffset,std::size_t>;
+  struct MemoEntry {
+    Match match{Match::no};
+    ByteOffset end{};
+    std::size_t cursor{};
+    std::uint64_t steps{}, events{}, extra_depth{};
+    std::vector<CstEvent> fragment; // leaf indices relative to this fragment
+    std::vector<LexicalElement> leaves;
+    std::optional<FailureCandidate> expectations;
+    bool changed_failure{};
+    std::optional<FailureCandidate> last_failure;
+  };
+  struct MemoCapture {
+    MemoKey key;
+    std::size_t event_start{};
+    std::uint64_t steps{}, events{}, depth{}, peak{}, failure_revision{};
+    std::optional<FailureCandidate> saved_expectations;
+  };
   struct Frame {
     ExprId id;
     Transaction mark;
@@ -37,6 +62,7 @@ class Interpreter {
     std::optional<FailureCandidate> saved_expectations;
     std::optional<std::pair<std::uint32_t,ByteOffset>> active_ref;
     bool recovery_enabled{};
+    std::optional<MemoCapture> memo{};
   };
   const SourceSlice& source_;
   const FrozenGrammar& graph_;
@@ -52,6 +78,12 @@ class Interpreter {
   std::optional<std::size_t> failure_cut_depth_;
   std::size_t probe_depth_{};
   bool recover_errors_{};
+  std::stop_token cancellation_;
+  MemoOptions memo_options_;
+  MemoStats memo_stats_;
+  std::map<MemoKey,MemoEntry> memo_;
+  std::vector<std::size_t> capturing_; // reference frame indices
+  std::uint64_t failure_revision_{};
 
 
   Transaction checkpoint() {
@@ -81,16 +113,32 @@ class Interpreter {
   [[noreturn]] void invariant(const char* message) const {
     throw Stop{Status::internal_error, FailureReason::internal_error, offset(), message};
   }
+  void poll() const {
+    if (cancellation_.stop_requested())
+      throw Stop{Status::cancelled,FailureReason::cancelled,offset(),"parse cancelled"};
+  }
   void step() {
+    poll();
     if (!session_.step()) limit(FailureReason::budget_steps, "PEG work limit");
   }
   void event() {
+    poll();
     if (!session_.charge_event()) limit(FailureReason::budget_events, "CST event limit");
   }
   ExprId definition(grammar::RuleId rule) const {
     return graph_.rule_definitions().at(rule.value);
   }
   const Expression& expression(ExprId id) const { return graph_.expressions().at(id.value); }
+
+  const grammar::NativeRuleDescriptor& native_descriptor(std::uint32_t id) const {
+    const auto& rules = graph_.native_rules();
+    const auto it = std::find_if(rules.begin(),rules.end(),[&](const auto& n){return n.id.value==id;});
+    if (it == rules.end() || !it->callback) unsupported("unbound reachable native rule");
+    return *it;
+  }
+  NativeInputMode native_mode() const {
+    return std::holds_alternative<Scannerless>(input_) ? NativeInputMode::bytes : NativeInputMode::tokens;
+  }
 
   bool physical_element(const LexicalElement& leaf, ByteOffset start) const {
     const auto key = leaf.kind();
@@ -150,6 +198,12 @@ class Interpreter {
           if (!std::holds_alternative<Scannerless>(input_)) unsupported("literal needs byte input");
           break;
         case Kind::reference: visit(definition(e.reference.id)); break;
+        case Kind::native_rule: {
+          const auto& n = native_descriptor(e.kind_id);
+          if (n.input_mode != NativeInputMode::any && n.input_mode != native_mode())
+            unsupported("native rule incompatible with input adapter");
+          break;
+        }
         case Kind::recovery:
           if ((e.recovery.mode == grammar::RecoveryMode::bytes) !=
               std::holds_alternative<Scannerless>(input_))
@@ -158,7 +212,7 @@ class Interpreter {
         case Kind::sequence: case Kind::ordered_choice: case Kind::node: case Kind::eof:
         case Kind::optional: case Kind::repeat: case Kind::one_or_more: case Kind::bounded_repeat:
         case Kind::and_predicate: case Kind::not_predicate: case Kind::cut: break;
-        default: unsupported("operator unavailable in S2.3");
+        default: unsupported("operator unavailable in S2.4");
       }
       for (auto id : e.operands) visit(id);
     }
@@ -184,6 +238,7 @@ class Interpreter {
     if (const auto* lexer = std::get_if<ContextualInput>(&input_)) {
       step();
       auto lexed = lexer->next(source_, session_.lexer_state());
+      poll();
       if (!physical_element(lexed.element, offset()) ||
           lexed.next_state.byte_offset != lexed.element.range().end)
         invariant("contextual lexer violated physical token contract");
@@ -205,9 +260,13 @@ class Interpreter {
     }
     return token;
   }
-  bool miss(std::string expected) {
+  void set_last_failure(std::optional<FailureCandidate> failure) {
+    last_failure_ = std::move(failure);
     failure_cut_depth_.reset();
-    last_failure_ = FailureCandidate{static_cast<std::size_t>(offset()), {expected}};
+    ++failure_revision_;
+  }
+  bool miss(std::string expected) {
+    set_last_failure(FailureCandidate{static_cast<std::size_t>(offset()), {expected}});
     session_.record_failure(offset(), std::move(expected));
     return false;
   }
@@ -238,6 +297,178 @@ class Interpreter {
     append({source_.snapshot(), range,
             {ns.language, ns.revision, std::get<Scannerless>(input_).literal_kind},
             ElementClass::token});
+    return true;
+  }
+
+  // A callback receives capabilities, not the mutable session or raw source.
+  // Its frame owns all output and context changes. A first fatal API error is
+  // retained even if the callback catches it and attempts to return success.
+  class NativeContext final : public NativeParseContext {
+    Interpreter& parser_;
+    const grammar::NativeRuleDescriptor& descriptor_;
+    ByteOffset begin_;
+    std::size_t open_nodes_{};
+    std::exception_ptr fatal_;
+
+    template<class F> decltype(auto) guarded(F&& action) {
+      if (fatal_) std::rethrow_exception(fatal_);
+      try {
+        parser_.step();
+        return std::forward<F>(action)();
+      } catch (...) {
+        fatal_ = std::current_exception();
+        throw;
+      }
+    }
+    void require_mode(NativeInputMode expected) const {
+      if (parser_.native_mode()!=expected) parser_.invariant("native input mode violation");
+    }
+    void require_context(bool write, bool lexical=false) const {
+      if (descriptor_.context != grammar::NativeContextPolicy::checkpointed ||
+          (write && descriptor_.side_effects != grammar::NativeSideEffects::transactional))
+        parser_.invariant("native context effect not declared");
+      if (lexical && !std::holds_alternative<ContextualInput>(parser_.input_))
+        parser_.invariant("native lexical context requires contextual input");
+    }
+    void check_end(ByteOffset end) const {
+      if (end > parser_.source_.range().end || end < begin_ ||
+          (descriptor_.declared_lookahead_bytes && end-begin_ > descriptor_.declared_lookahead_bytes))
+        parser_.invariant("native source/lookahead bound exceeded");
+    }
+    std::optional<LexedToken> token() {
+      require_mode(NativeInputMode::tokens);
+      auto item=parser_.peek();
+      if (item) check_end(item->element.range().end);
+      return item;
+    }
+    std::optional<std::uint32_t> top(bool mode_stack) {
+      return guarded([&]() -> std::optional<std::uint32_t> {
+        require_context(false,true);
+        const auto& state=parser_.session_.lexer_state();
+        const auto& stack=mode_stack ? state.modes : state.indents;
+        if (stack.empty()) return {};
+        return stack.back();
+      });
+    }
+    void change_stack(bool mode_stack,std::optional<std::uint32_t> value) {
+      guarded([&] {
+        require_context(true,true);
+        auto state=parser_.session_.lexer_state();
+        auto& stack=mode_stack ? state.modes : state.indents;
+        if (value) stack.push_back(*value);
+        else {
+          if (stack.empty()) parser_.invariant("native lexical stack underflow");
+          stack.pop_back();
+        }
+        parser_.session_.set_lexer_state(std::move(state));
+      });
+    }
+  public:
+    NativeContext(Interpreter& parser,const grammar::NativeRuleDescriptor& descriptor)
+      : parser_(parser), descriptor_(descriptor), begin_(parser.offset()) {}
+    void rethrow_fatal() const { if (fatal_) std::rethrow_exception(fatal_); }
+    std::size_t open_nodes() const noexcept { return open_nodes_; }
+    void step() override { guarded([] {}); }
+    NativeInputMode input_mode() override { return guarded([&] {return parser_.native_mode();}); }
+    ByteOffset position() override { return guarded([&] {return parser_.offset();}); }
+    ByteOffset remaining() override {
+      return guarded([&] {return parser_.source_.range().end-parser_.offset();});
+    }
+    std::optional<unsigned char> peek_byte(ByteOffset relative) override {
+      return guarded([&]() -> std::optional<unsigned char> {
+        require_mode(NativeInputMode::bytes);
+        if (relative >= parser_.source_.range().end-parser_.offset()) return {};
+        const auto at=parser_.offset()+relative;
+        check_end(at+1);
+        return static_cast<unsigned char>(parser_.source_.source().bytes()[at]);
+      });
+    }
+    void consume_bytes(ByteOffset count, TokenKind kind) override {
+      guarded([&] {
+        require_mode(NativeInputMode::bytes);
+        if (!count || !kind || count > parser_.source_.range().end-parser_.offset())
+          parser_.invariant("invalid native byte consumption");
+        const auto end=parser_.offset()+count;
+        check_end(end);
+        for (ByteOffset i=0;i<count;++i) parser_.step();
+        const auto ns=parser_.graph_.token_namespace();
+        parser_.append({parser_.source_.snapshot(),{parser_.offset(),end},
+                        {ns.language,ns.revision,kind},ElementClass::token});
+      });
+    }
+    std::optional<NativeToken> peek_token() override {
+      return guarded([&]() -> std::optional<NativeToken> {
+        auto item=token();
+        if (!item) return {};
+        return NativeToken{item->element.kind(),item->element.type(),item->element.range()};
+      });
+    }
+    std::optional<std::string> peek_token_text() override {
+      return guarded([&]() -> std::optional<std::string> {
+        auto item=token();
+        if (!item) return {};
+        const auto text=item->element.bytes();
+        for (std::size_t i=0;i<text.size();++i) parser_.step();
+        return std::string(text);
+      });
+    }
+    bool consume_token(TokenKind expected) override {
+      return guarded([&] {
+        if (!expected) parser_.invariant("zero native token kind");
+        auto item=token();
+        if (!item || item->element.type()==ElementClass::error ||
+            item->element.kind().kind!=expected) return false;
+        parser_.consume(std::move(*item));
+        return true;
+      });
+    }
+    void start_node(std::uint32_t kind) override {
+      guarded([&] {
+        if (!kind) parser_.invariant("zero native syntax kind");
+        parser_.event(); parser_.events_.start(kind); ++open_nodes_;
+      });
+    }
+    void finish_node() override {
+      guarded([&] {
+        if (!open_nodes_) parser_.invariant("native cannot finish a caller node");
+        parser_.event(); parser_.events_.finish(); --open_nodes_;
+      });
+    }
+    std::optional<std::uint64_t> context_at(std::size_t index) override {
+      return guarded([&]() -> std::optional<std::uint64_t> {
+        require_context(false);
+        const auto& values=parser_.session_.context();
+        if (index>=values.size()) return {};
+        return values[index];
+      });
+    }
+    void push_context(std::uint64_t value) override {
+      guarded([&] { require_context(true); parser_.session_.push_context(value); });
+    }
+    std::optional<std::uint32_t> mode() override { return top(true); }
+    std::optional<std::uint32_t> indent() override { return top(false); }
+    void push_mode(std::uint32_t value) override { change_stack(true,value); }
+    void pop_mode() override { change_stack(true,{}); }
+    void push_indent(std::uint32_t value) override { change_stack(false,value); }
+    void pop_indent() override { change_stack(false,{}); }
+  };
+
+  bool execute_native(const Expression& e) {
+    const auto& descriptor=native_descriptor(e.kind_id);
+    const auto begin=offset();
+    poll();
+    NativeContext context(*this,descriptor);
+    NativeResult result;
+    try { result=descriptor.callback(context); }
+    catch (...) { context.rethrow_fatal(); throw; }
+    context.rethrow_fatal();
+    poll();
+    if (result.status==NativeMatch::no_match)
+      return miss(result.expected.empty() ? "native "+descriptor.stable_name : std::move(result.expected));
+    if (result.status!=NativeMatch::match) invariant("invalid native recognition status");
+    if (context.open_nodes()) invariant("native matched with unbalanced nodes");
+    if (!descriptor.may_match_empty && offset()==begin)
+      invariant("native violated consuming success contract");
     return true;
   }
 
@@ -333,6 +564,145 @@ class Interpreter {
       session_.record_failure(local->byte_offset, std::move(expected));
   }
 
+  void note_depth(std::uint64_t depth) {
+    for (auto index : capturing_) {
+      auto& capture=*frames_[index].memo;
+      capture.peak=std::max(capture.peak,depth);
+    }
+  }
+  bool memo_context_safe() const {
+    // The graph is transitively native/cut/recovery free by freeze validation.
+    // Stay conservative about contextual lexer state and opaque native context.
+    const auto& lexer=session_.lexer_state();
+    return !std::holds_alternative<ContextualInput>(input_) &&
+           lexer.modes.empty() && lexer.indents.empty() && session_.context().empty();
+  }
+  void replay_fragment(const MemoEntry& entry) {
+    // Work, emitted (including abandoned) events, and peak depth have already
+    // been charged logically. Only the live, committed fragment is replayed.
+    const auto base=leaves_.size();
+    for (const auto& leaf : entry.leaves) {
+      poll(); leaves_.push_back(leaf);
+    }
+    for (const auto& e : entry.fragment) {
+      poll();
+      switch (e.type) {
+        case CstEventType::start_node:
+          if (e.error_node) invariant("error event in pure memo fragment");
+          events_.start(e.kind); break;
+        case CstEventType::leaf:
+          if (e.leaf_index>=entry.leaves.size()) invariant("invalid memo leaf reference");
+          events_.leaf(base+e.leaf_index); break;
+        case CstEventType::finish_node: events_.finish(); break;
+        default: invariant("invalid memo event");
+      }
+    }
+    position(entry.end);
+    session_.advance(entry.cursor);
+    merge_expectations(entry.expectations);
+    if (entry.changed_failure) set_last_failure(entry.last_failure);
+  }
+  std::optional<Match> begin_memo(Frame& frame, grammar::RuleId rule) {
+    if (!memo_options_.enabled || !graph_.memoization_eligible(rule)) return {};
+    if (!memo_context_safe()) { ++memo_stats_.context_bypasses; return {}; }
+    poll();
+    const MemoKey key{rule.value,offset(),session_.cursor()};
+    const auto found=memo_.find(key);
+    if (found!=memo_.end()) {
+      const auto& entry=found->second;
+      // With insufficient headroom execute the original path, so the exact
+      // resource failure offset/counters are not manufactured by a cache hit.
+      if (!session_.replay(entry.steps,entry.events,entry.extra_depth)) {
+        ++memo_stats_.budget_bypasses;
+        return {};
+      }
+      ++memo_stats_.hits;
+      note_depth(session_.budget().depth+entry.extra_depth);
+      replay_fragment(entry);
+      return entry.match;
+    }
+    ++memo_stats_.misses;
+    if (memo_.size()>=memo_options_.max_entries || memo_stats_.bytes>=memo_options_.max_bytes) {
+      ++memo_stats_.capacity_skips; return {};
+    }
+    const auto& budget=session_.budget();
+    frame.memo=MemoCapture{key,events_.events().size(),budget.steps,budget.events,
+                           budget.depth,budget.depth,failure_revision_,session_.take_expectations()};
+    capturing_.push_back(frames_.size()-1);
+    return {};
+  }
+  void admit_memo(const Frame& frame,const MemoCapture& capture,Match match,
+                  const std::optional<FailureCandidate>& local) {
+    if (memo_.size()>=memo_options_.max_entries) { ++memo_stats_.capacity_skips; return; }
+    const auto event_count=events_.events().size()-capture.event_start;
+    const auto leaf_count=leaves_.size()-frame.mark.leaf_count;
+    const bool changed=failure_revision_!=capture.failure_revision;
+    // Capacity accounting: entry/key/index allowance, live event/leaf values,
+    // candidate vector elements and string payloads. Not allocator RSS.
+    const auto available=memo_options_.max_bytes-memo_stats_.bytes;
+    std::size_t bytes=0;
+    auto add=[&](std::size_t n,std::size_t unit) {
+      if (unit && n>(available-bytes)/unit) return false;
+      bytes+=n*unit;
+      return true;
+    };
+    auto candidate=[&](const std::optional<FailureCandidate>& f) {
+      if (!f) return true;
+      if (!add(f->expected.size(),sizeof(std::string))) return false;
+      for (const auto& expected : f->expected) if (!add(expected.size(),1)) return false;
+      return true;
+    };
+    if (!add(1,sizeof(MemoKey)+sizeof(MemoEntry)+4*sizeof(void*)) ||
+        !add(event_count,sizeof(CstEvent)) || !add(leaf_count,sizeof(LexicalElement)) ||
+        !candidate(local) || (changed && !candidate(last_failure_))) {
+      ++memo_stats_.capacity_skips; return;
+    }
+    try {
+      MemoEntry entry;
+      entry.match=match; entry.end=offset(); entry.cursor=session_.cursor();
+      entry.steps=session_.budget().steps-capture.steps;
+      entry.events=session_.budget().events-capture.events;
+      entry.extra_depth=capture.peak-capture.depth;
+      entry.expectations=local; entry.changed_failure=changed;
+      if (changed) entry.last_failure=last_failure_;
+      entry.fragment.reserve(event_count);
+      for (std::size_t i=capture.event_start;i<events_.events().size();++i) {
+        poll();
+        auto e=events_.events()[i];
+        if (e.type==CstEventType::leaf) {
+          if (e.leaf_index<frame.mark.leaf_count) invariant("memo fragment references external leaf");
+          e.leaf_index-=frame.mark.leaf_count;
+          if (e.leaf_index>=leaf_count) invariant("memo fragment leaf out of range");
+        }
+        entry.fragment.push_back(e);
+      }
+      entry.leaves.reserve(leaf_count);
+      for (std::size_t i=frame.mark.leaf_count;i<leaves_.size();++i) {
+        poll(); entry.leaves.push_back(leaves_[i]);
+      }
+      if (memo_.emplace(capture.key,std::move(entry)).second) {
+        ++memo_stats_.stores; memo_stats_.bytes+=bytes; memo_stats_.entries=memo_.size();
+      }
+    } catch (const std::bad_alloc&) {
+      // An optional cache admission failure does not invalidate recognition.
+      ++memo_stats_.capacity_skips;
+    }
+  }
+  void finish_memo(Frame& frame,Match match) {
+    if (!frame.memo) return;
+    if (capturing_.empty() || capturing_.back()!=frames_.size()-1)
+      invariant("memo capture stack mismatch");
+    capturing_.pop_back();
+    auto capture=std::move(*frame.memo);
+    frame.memo.reset();
+    auto local=session_.take_expectations();
+    session_.restore_expectations(std::move(capture.saved_expectations));
+    if (match==Match::committed || session_.diagnostics().size()!=frame.mark.session.diagnostic_mark ||
+        !memo_context_safe()) invariant("ineligible effect in pure memo rule");
+    admit_memo(frame,capture,match,local);
+    merge_expectations(std::move(local));
+  }
+
   void enter(ExprId id) {
     step();
     if (session_.budget().depth >= session_.budget().limits.max_depth)
@@ -341,9 +711,11 @@ class Interpreter {
                 0, 0, offset(), {}, {}, false};
     frames_.push_back(std::move(frame));
     if (!session_.enter_rule()) invariant("inconsistent evaluator depth");
+    note_depth(session_.budget().depth);
   }
   void leave(bool matched) {
     auto& frame = frames_.back();
+    if (frame.memo && !capturing_.empty() && capturing_.back()==frames_.size()-1) capturing_.pop_back();
     if (frame.active_ref) active_refs_.erase(*frame.active_ref);
     if (matched) commit(frame.mark);
     else rollback(std::move(frame.mark));
@@ -384,9 +756,14 @@ class Interpreter {
             if (!active_refs_.insert(key).second) invariant("recursive rule made no input progress");
             frame.active_ref = key;
             ++frame.next;
+            if (const auto cached=begin_memo(frame,e.reference.id)) {
+              match=*cached;
+              break;
+            }
             enter(definition(e.reference.id));
             continue;
           }
+          finish_memo(frame,match);
           break;
         case Kind::node:
           if (!frame.next) {
@@ -455,8 +832,7 @@ class Interpreter {
             if (committed && failure_cut_depth_ &&
                 *failure_cut_depth_ == session_.choice_depth())
               session_.commit_choice();
-            failure_cut_depth_.reset();
-            last_failure_.reset();
+            set_last_failure({});
             match = Match::yes;
           } else merge_expectations(std::move(local));
           break;
@@ -476,9 +852,8 @@ class Interpreter {
           const bool positive = e.kind == Kind::and_predicate;
           leave(false);
           --probe_depth_;
-          failure_cut_depth_.reset();
           session_.restore_expectations(std::move(saved));
-          last_failure_.reset();
+          set_last_failure({});
           if (!accepted) miss(positive ? "positive lookahead" : "negative lookahead");
           match = accepted ? Match::yes : Match::no;
           continue;
@@ -487,6 +862,9 @@ class Interpreter {
           if (!session_.choice_depth()) invariant("cut without active choice");
           session_.commit_choice();
           match = Match::yes;
+          break;
+        case Kind::native_rule:
+          match = execute_native(e) ? Match::yes : Match::no;
           break;
         case Kind::literal: case Kind::token: case Kind::eof:
           match = terminal(e) ? Match::yes : Match::no;
@@ -506,14 +884,16 @@ class Interpreter {
   }
 
 public:
-  Interpreter(const SourceSlice& source, const FrozenGrammar& graph, Input input, BudgetLimits limits, bool recover_errors)
-      : source_(source), graph_(graph), input_(std::move(input)), session_(limits), recover_errors_(recover_errors) {
+  Interpreter(const SourceSlice& source, const FrozenGrammar& graph, Input input, const ParseOptions& options)
+      : source_(source), graph_(graph), input_(std::move(input)), session_(options.limits),
+        recover_errors_(options.recover_errors), cancellation_(options.cancellation), memo_options_(options.memo) {
     position(source.range().begin);
   }
 
   void run(ParseResult& result, const ParseOptions& options) {
     std::optional<Transaction> document;
     try {
+      poll();
       const auto root = select(options);
       validate_input();
       document = checkpoint();
@@ -521,6 +901,7 @@ public:
       events_.start(options.root_kind);
       auto match = evaluate(root);
       if (match == Match::yes && !eof()) match = Match::no;
+      poll();
       if (match != Match::yes) {
         const bool committed = match == Match::committed;
         auto failure = committed ? last_failure_ : session_.farthest_failure();
@@ -548,6 +929,7 @@ public:
         commit(*document);
         document.reset();
         auto tree = std::make_shared<const FlatGreenTree>(events_.build_slice(source_, leaves_));
+        poll();
         auto diagnostics = session_.diagnostics();
         auto outcome = make_outcome(diagnostics.empty() ? Status::success : Status::recovered,
                                     session_.cursor(), true);
@@ -572,9 +954,10 @@ public:
       while (!frames_.empty()) leave(false);
       if (document) rollback(std::move(*document));
       result.outcome = make_outcome(Status::internal_error, 0, false,
-          FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(at), "nonstandard lexer exception"});
+          FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(at), "nonstandard lexer/native exception"});
     }
     result.budget = session_.budget();
+    result.memo = memo_stats_;
   }
 
 };
@@ -592,7 +975,7 @@ ParseResult parse_full(SourceSlice source, std::shared_ptr<const FrozenGrammar> 
     return result;
   }
   try {
-    Interpreter(result.input, *result.grammar, std::move(input), options.limits, options.recover_errors).run(result, options);
+    Interpreter(result.input, *result.grammar, std::move(input), options).run(result, options);
   } catch (const std::exception& error) {
     result.outcome = make_outcome(Status::internal_error, 0, false,
         FailureDetail{FailureReason::internal_error, static_cast<std::size_t>(start), error.what()});

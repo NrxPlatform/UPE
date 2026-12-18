@@ -179,3 +179,63 @@ cmake --build build/debug --target parser_cli --parallel 4
 ```
 
 The README describes the CLI demo and its syntax-error exit code. If leak detection is blocked, rerun ASan/UBSan with detect_leaks=0 and retain the explicit blocker. The next stage is S2.4 native execution and selective memoization: preserve this transaction/status/diagnostic model and compare memoized vs nonmemoized trees and diagnostics exactly.
+
+---
+
+# S2.4 — Native execution and selective memoization
+
+**2026-12-18 · Local Debug implementation evidence, maintainer verification pending.** The maintainer authorized S2.4 and requested only Debug build/test in this environment; other variants will be executed on the maintainer machine. The source was reconstructed from the original Phase 1 ZIP and accepted S2.1/S2.2 overlays identified above plus `UPE-S2.3-patch.zip` (SHA-256 `39277d7f2ccb64bae1855cc7e18872dc862c81ca7ec177a68f5f16e7906858d2`). All baseline archive hashes were verified. S2.3 continuation approval is recorded, but no maintainer test log, compiler details, Git SHA, branch, worktree cleanliness or CI was supplied. S2.4 is an added/modified-file overlay on S2.3. The authoritative parser_docs.zip is unchanged.
+
+## S2.4 execution policies and boundaries
+
+- Keep the native C++ grammar builder, metadata contracts and immutable frozen graph. `register_native(desc,callback,lifetime)` binds a function pointer and optional shared frontend lifetime pin. Metadata-only descriptors continue to freeze for Phase 1 compatibility; reaching an unbound hook or incompatible adapter is an unsupported configuration even in an untried alternative. Validate effect, mode, rollback and cancellation metadata. Fingerprint bound presence and declared mode but not code addresses or pins; author must change the pinned revision when hook semantics change.
+- NativeParseContext is borrowed for one invocation and exposes checked byte peek/consumption, physical token metadata/spelling/consumption, node start/finish, append-only syntactic context and contextual lexer mode/indent stacks. No raw session/builder/snapshot handle, arbitrary event injection, synthetic leaf insertion, direct cut or committed diagnostic publication. The native result is typed match/no_match with optional expectation description; fatal outcomes come from runtime capabilities. A nonzero declared_lookahead_bytes now bounds physical read/consume extent relative to hook entry; zero means slice/work bounds. Successful non-nullable hooks must make physical byte progress and balance their own nodes; a failing hook's open speculative nodes are safely restored. Token callbacks handle trivia explicitly, cannot consume a lexical error as a clean match and must use the selected namespace. Spelling copies and byte consumption are work charged per byte.
+- Reads of additional context require checkpointed policy; writes also require transactional effects. Ordinary syntax consumption/emission is not an extra context effect. Only contextual input supports mode/indent stack operations. Session checkpoints retain lexer stacks, append-only context length and builder/leaf boundaries, thus rollback restores these effects even after a successful hook inside a discarded branch or predicate. Native no_match is recoverable by explicit boundaries, but exceptions, progress/bounds/effect violations and cancellation/limits never are. The restricted context keeps the first fatal exception sticky even if a callback catches it and returns success. This is cooperative trusted C++ execution, not a sandbox: arbitrary external effects, retaining borrowed context, or running unbounded CPU loops without step() are forbidden but cannot be fully prevented. Nested PEG dispatch from native code, arbitrary native recovery/diagnostic emission, dynamic loading, zero-width lexical controls and mixed-mode/child frontend activation remain unavailable.
+- ParseOptions accepts a C++20 stop_token. Poll before/after callback, after contextual lexing, during evaluator work/event operations, memo replay/copy and before terminal publication. Native CPU-only loops must cooperate through step(). Contextual lexer callbacks and external C++ bodies cannot be forcibly interrupted; tests inject a stop request at controlled points to prove propagation. Cancellation publishes no tree or speculative diagnostics. Finer-grained cancellation during other allocations/tree construction and complete allocation/time limits remain S2.5.
+- Memoization requires both enable_memoization(rule) before freeze and options.memo.enabled=true for the parse. Freeze rejects transitively native/cut/recovery-containing or unresolved graphs; right recursion is allowed subject to existing validation and active reference guards. A native descriptor's memoizable promise alone is not sufficient eligibility. Runtime bypasses contextual input, nonempty modes/indents or opaque session context. Unmarked rules and directly evaluated entrypoint definitions are not cached. No mixed-context cache, cross-session cache, cross-revision/incremental reuse, or native replay is implemented.
+- A session table fixes the complete source snapshot and bounded slice, grammar graph/fingerprint, input adapter/token stream, entrypoint and options. The explicit key adds rule ID, absolute byte position and physical token cursor. Eligibility prevents reading parser-specific mutable state, so no partial context fingerprint is used. Success and ordinary failure records own end cursor/byte offset, relative live CST event fragment, retained lexical values, local farthest expectation set and causal last-failure effect. Replay rebases leaf indices and merges expectation scope; it restores exactly the ordinary transaction behavior, including lookahead and failure propagation to an enclosing cut/recovery boundary. No committed/fatal/recovered rule entry is admitted. Cache entries survive speculative rollback because pure dependency keys and immutable fragments remain valid.
+- Hits atomically charge the original logical steps/events (including abandoned work) plus relative peak evaluator depth. If these would exceed remaining budgets, evaluate live instead, preserving exact limit offset and counters. This preserves logical budget semantics under tested deterministic input/options, while actual execution and asynchronous cancellation timing may differ. Stop admission at bounded max_entries/max_bytes (defaults 4096 entries/4 MiB accounted payload); allocation failure when admitting an optional entry bypasses admission. Existing entries remain usable. Count entry/key/index allowance, event/leaf value storage, candidate elements and string payload; not exact allocator RSS. Stats expose hits, misses, stores, capacity skips, budget/context bypasses and resident count/bytes. No eviction policy or speed guarantee; copying checkpoints, red paths and capture-depth bookkeeping remain correctness-first choices. S2.5 will evaluate throughput/memory and broaden bounded resource evidence.
+- Public native descriptor, options, result and budget layouts changed; recompile consumers. No external parser/graph dependencies, grammar DSL, frontend registry, query system, language implementation or fine-grained incrementality introduced.
+
+## Actually executed evidence (Debug only)
+
+Linux x86_64 Debian 13, GCC 14.2.0, CMake/CTest 3.31.6, Unix Makefiles, C++20, -g, -Wall -Wextra -Wpedantic -Werror. Clean reconstructed source Debug build of upe_tests ran all 47 previous and 10 new registrations. Final code including the additional tied-expectation case was rebuilt and retested.
+
+| Configuration | Result |
+|---|---|
+| GCC Debug | 57/57 PASS, zero failed or skipped |
+| GCC Release | Not run — maintainer requested local variants |
+| GCC ASan + UBSan | Not run — maintainer requested local variants |
+| Leak detection | Not run — unresolved S2.3 host restriction, no S2.4 leak claim |
+| Clang Debug | Not run — maintainer requested local variants |
+
+| New focused registration (independent target) | Evidence |
+|---|---|
+| grammar.native.binding (test_grammar_native_binding) | CORE-16: frozen callback binding, address-independent fingerprint, mode fingerprint, lifetime pin through result ownership, null binding and unsafe rollback metadata. |
+| grammar.memo (test_grammar_memo) | CORE-07/08/16: selected rule id, fingerprint, builder ownership/move, recursive pure graph, transitive refusal of native/cut/recovery including native memoizable promise. |
+| peg.native.bytes (test_peg_native_bytes) | CORE-05/09/10/11/16: scannerless digits native with exact slice and CST shape, expected text, native partial mismatch rollback including open node, recovery from boundary entry. |
+| peg.native.context (test_peg_native_context) | CORE-04/05/10/16: physical token/trivia and lexical errors, owned spelling, real contextual lexical mode/indent and context mutation, rollback of probes/failed branch, input mode mismatch. |
+| peg.native.failures (test_peg_native_failures) | CORE-05/14/16: exceeded read/consume bounds including token text, wrong mode, zero progress/kind, node imbalance/underflow, undeclared and read-only effect violation, invalid status, standard/nonstandard exception and caught-but-sticky contract error; unbound preflight and legal nullable hook. |
+| peg.native.limits (test_peg_native_limits) | CORE-14/16: work/event limit sticky, pre-cancel, controlled stop inside context and immediately before callback return; no fallback/recovery or tree/diagnostic leakage. |
+| peg.memo.equivalence (test_peg_memo_equivalence) | CORE-04/05/06/08/09/10: real probe-to-consume success hits, cached ordinary failure, tied expectation order, causal committed failure and repaired tree/diagnostic equivalence. |
+| peg.memo.tokens (test_peg_memo_tokens) | CORE-05/08/10/11: eager token + trivia slice identity/rebased leaves and token cursor, contextual and nonempty native-context bypass. |
+| peg.memo.limits (test_peg_memo_limits) | CORE-08/14: observed nested hits, entry/byte/zero admission limits, all lower step/event/depth thresholds including exact failure offsets, nonrefunded logical charges, recursive fragments and session-local isolation. |
+| peg.memo.oracle (test_peg_memo_oracle) | CORE-08/09/10/15: 2,186 cases over a,b,semicolon of lengths 0–6 with strict/recovery modes; compare paired full memo-off/on results, observed cache hits, valid/recovered/failure cases. |
+
+The equivalence helper compares status, complete, cursor, consumed ranges, failure reason/offset/message, tree availability, exact reconstruction and full deterministic dump (node hierarchy, class/kind, ranges, leaf bytes), diagnostic codes/severity/ranges/messages and recovery info, logical steps/events/diagnostics/depth/peak/recovery/insertions. This is memo-on/off differential evidence on original synthetic fixtures, not an independent reference parser or exhaustive proof for all grammars. The focused equivalence target compiled only its own test source plus required libraries and ran 1/1. The S2.4 filter ran all 10/10. No Release/ASan/UBSan/Clang or long fuzz campaign, independent concurrent stress, code sandbox, benchmark, or language completeness evidence is claimed. CORE-08 has a real eligible cache and equivalence path; full CORE-05/08/14/16, G1/G3 review and remaining hardening are not signed off.
+
+## Maintainer reproduction
+
+From repository root after applying S2.4 to S2.3:
+
+```bash
+bash scripts/test.sh --filter '^(grammar\.(native\.binding|memo)|peg\.(native|memo)\..*)$' --jobs 4
+bash scripts/test.sh --jobs 4
+bash scripts/test.sh --release --jobs 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 bash scripts/test.sh --asan --jobs 4
+CXX=clang++ cmake -S . -B build/clang-debug -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON
+cmake --build build/clang-debug --target upe_tests --parallel 4
+ctest --test-dir build/clang-debug --output-on-failure
+```
+
+Expected 10/10 focused and 57/57 aggregate per supported configuration. Only the Debug/focused commands were executed in the assistant environment for this stage. If leak detection is unavailable, record the reason separately; a detect_leaks=0 run is not leak acceptance. Next: S2.5 concurrency, resource, overflow/validation depth, malformed/fuzz/benchmark hardening; then S2.6 exact-revision acceptance.
